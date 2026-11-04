@@ -182,5 +182,25 @@ int main(int argc, char * argv[])
     return 1;
   }
 
+  // The GUI's "Start episode" also leaves Initial for Compliant (startEpisode() alone does not).
+  ctl.requestState("Initial");
+  if(!tick(4000) || ctl.requestedState() != "Initial")
+  {
+    mc_rtc::log::critical("Did not get back to Initial");
+    return 1;
+  }
+  if(!ctl.gui()->handleRequest({"Collab", "Episode"}, "Start episode", mc_rtc::Configuration{}))
+  {
+    mc_rtc::log::critical("No 'Start episode' button in the GUI");
+    return 1;
+  }
+  if(!tick(4000) || ctl.requestedState() != "Compliant" || !ctl.datastore().get<bool>("Recording"))
+  {
+    mc_rtc::log::critical("Start episode from Initial ended in '{}', expected a recording in Compliant",
+                          ctl.requestedState());
+    return 1;
+  }
+  ctl.stopEpisode();
+
   return 0;
 }

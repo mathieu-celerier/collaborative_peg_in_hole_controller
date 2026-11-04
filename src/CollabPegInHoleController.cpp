@@ -2387,7 +2387,24 @@ void CollabPegInHoleController::addGui()
                     mc_rtc::gui::Label("Recording", [this]() { return recording_ ? "yes" : "no"; }),
                     mc_rtc::gui::Label("Outcome", [this]() { return episodeOutcome_; }),
                     mc_rtc::gui::Label("Duration (s)", [this]() { return recording_ ? episodeTick_ * timeStep : 0.0; }),
-                    mc_rtc::gui::Button("Start episode", [this]() { startEpisode(); }),
+                    // The operator's start also hands the plate to the people: from Initial it
+                    // requests Compliant (the Initial state waits for homing to finish first).
+                    // Only the button does this: SimHumanPartner calls startEpisode() directly
+                    // and requests its own states, so simulated episodes are unchanged.
+                    mc_rtc::gui::Button("Start episode",
+                                        [this]()
+                                        {
+                                          startEpisode();
+                                          if(requestedState_ == "Initial")
+                                          {
+                                            requestState("Compliant");
+                                          }
+                                          else if(requestedState_ == "Deinsert")
+                                          {
+                                            mc_rtc::log::warning("[CollabPegInHoleController] Episode started during "
+                                                                 "the de-insert lift: press Go to Compliant after it.");
+                                          }
+                                        }),
                     mc_rtc::gui::Button("Mark success", [this]() { markEpisode("success"); }),
                     mc_rtc::gui::Button("Mark failure", [this]() { markEpisode("failure"); }),
                     mc_rtc::gui::Button("Stop episode", [this]() { stopEpisode(); }));
