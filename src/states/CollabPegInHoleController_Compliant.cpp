@@ -18,6 +18,11 @@ bool CollabPegInHoleController_Compliant::run(mc_control::fsm::Controller & ctl_
     output("GoToInitial");
     return true;
   }
+  if(ctl.requestedState() == "Deinsert")
+  {
+    output("GoToDeinsert");
+    return true;
+  }
   // Force-triggered dual compliance: free the end-effector while a force is applied.
   ctl.updateDualCompliance();
   return false;

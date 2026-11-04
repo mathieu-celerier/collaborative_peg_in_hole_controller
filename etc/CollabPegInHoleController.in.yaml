@@ -209,6 +209,25 @@ kinova_bota_peg_plate:
   # mid-ride.
   homing_duration: 2.5
   homing_posture_stiffness: 10.0
+  # De-insertion before homing. Homing is joint space, so the plate moves sideways while it may
+  # still sit on the pegs. With on_success, a "Stop episode" whose outcome is success enters the
+  # Deinsert state instead: the plate rises (world z) by `height` along a minimum-jerk path, then
+  # homes (or returns to Compliant). Only its height is stiff: it floats sideways as when freed and
+  # keeps a soft spring on its orientation, so the pegs guide it out. Above `max_force` vertically,
+  # or `max_error` off its height, the target comes back down at `backoff_speed` until the vertical
+  # force is under dual_force_enter, then it returns to Compliant.
+  # Off here: SimHumanPartner also marks success and stops episodes, and datasets must not
+  # change. The real arm turns it on in the user configuration. The GUI button
+  # {Collab, Mode} "De-insert" runs it at any time from Compliant.
+  deinsert:
+    on_success: false
+    height: 0.08 # m
+    duration: 3.0 # s
+    max_force: 30.0 # N
+    max_error: 0.03 # m
+    home_after: true
+    orientation_stiffness: 30.0
+    backoff_speed: 0.02 # m/s
   # Damps the arm's internal motion, which nothing else does once the end-effector is freed:
   # joints 1 and 3 are nearly parallel at this posture, so the arm has an internal
   # configuration the tool task can barely see. 2.0 is enough while the orientation is
@@ -275,6 +294,25 @@ transitions:
       CollabPegInHoleController_Compliant,
       GoToInitial,
       CollabPegInHoleController_Initial,
+      Auto,
+    ]
+  # De-insertion lift after a successful episode (see `deinsert` above)
+  - [
+      CollabPegInHoleController_Compliant,
+      GoToDeinsert,
+      CollabPegInHoleController_Deinsert,
+      Auto,
+    ]
+  - [
+      CollabPegInHoleController_Deinsert,
+      GoToInitial,
+      CollabPegInHoleController_Initial,
+      Auto,
+    ]
+  - [
+      CollabPegInHoleController_Deinsert,
+      GoToCompliant,
+      CollabPegInHoleController_Compliant,
       Auto,
     ]
 # Initial state

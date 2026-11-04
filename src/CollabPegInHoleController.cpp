@@ -29,6 +29,21 @@ std::map<std::string, std::vector<double>> makePostureMap(const std::vector<doub
   }
   return target;
 }
+
+// Add a point mass at a body's centre of mass. RBDyn reads the body inertias on every dynamics
+// call, so changing them after the robot is loaded reaches the QP and the observer alike.
+void addPointMass(mc_rbdyn::Robot & robot, const std::string & body, double mass)
+{
+  auto & mb = robot.mb();
+  const int bi = mb.bodyIndexByName(body);
+  const sva::RBInertiad & inertia = mb.body(bi).inertia();
+  const Eigen::Vector3d com =
+      inertia.mass() > 0.0 ? Eigen::Vector3d(inertia.momentum() / inertia.mass()) : Eigen::Vector3d::Zero();
+  const Eigen::Matrix3d comX = sva::vector3ToCrossMatrix(com);
+  // A point mass at com, its rotational inertia taken about the body origin like the rest.
+  const sva::RBInertiad added(mass, mass * com, -mass * comX * comX);
+  mb.body(bi, rbd::Body(inertia + added, mb.body(bi).name()));
+}
 } // namespace
 
 CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm,
@@ -77,6 +92,75 @@ CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm
     rconfig("vel_damper_lambda", lambda_);
     rconfig("max_external_torque_ratio", extTorqueRatio_);
     rconfig("external_torque_filter_hz", extTorqueFilterHz_);
+    if(rconfig.has("joint_torque_correction"))
+    {
+      auto tconfig = rconfig("joint_torque_correction");
+      tconfig("enabled", jointTorqueCorrection_);
+      tconfig("scale", jointTorqueScale_);
+      tconfig("offset", jointTorqueOffset_);
+    }
+    rconfig("extra_body_masses", extraBodyMasses_);
+    rconfig("wrench_damping", wrenchDamping_);
+    if(rconfig.has("residual_rezero"))
+    {
+      auto zconfig = rconfig("residual_rezero");
+      zconfig("enabled", residualRezero_);
+      zconfig("time_constant", residualRezeroTime_);
+      zconfig("still_time", residualRezeroStillTime_);
+      zconfig("still_velocity", residualRezeroStillVelocity_);
+    }
+    if(rconfig.has("deinsert"))
+    {
+      auto dconfig = rconfig("deinsert");
+      dconfig("on_success", deinsertOnSuccess_);
+      dconfig("height", deinsertHeight_);
+      dconfig("duration", deinsertDuration_);
+      dconfig("max_force", deinsertMaxForce_);
+      dconfig("max_error", deinsertMaxError_);
+      dconfig("home_after", deinsertHomeAfter_);
+      dconfig("orientation_stiffness", deinsertOrientationStiffness_);
+      dconfig("backoff_speed", deinsertBackoffSpeed_);
+      deinsertDuration_ = std::max(0.5, deinsertDuration_);
+    }
+  }
+  residualBias_ = Eigen::VectorXd::Zero(robot().mb().nrDof());
+  for(const auto & [body, mass] : extraBodyMasses_)
+  {
+    if(!robot().hasBody(body))
+    {
+      mc_rtc::log::warning("[CollabPegInHoleController] extra_body_masses: no body '{}' on robot '{}', ignored", body,
+                           robot().name());
+      continue;
+    }
+    // All three copies: the QP plans with robot(), the observer computes gravity on realRobot().
+    addPointMass(robot(), body, mass);
+    addPointMass(realRobot(), body, mass);
+    addPointMass(outputRobot(), body, mass);
+    mc_rtc::log::info("[CollabPegInHoleController] Added {:.3f} kg to '{}' (now {:.3f} kg)", mass, body,
+                      robot().mb().body(robot().bodyIndexByName(body)).inertia().mass());
+  }
+  const std::size_t nJoints = robot().refJointOrder().size();
+  if(jointTorqueScale_.empty())
+  {
+    jointTorqueScale_.assign(nJoints, 1.0);
+  }
+  if(jointTorqueOffset_.empty())
+  {
+    jointTorqueOffset_.assign(nJoints, 0.0);
+  }
+  if(jointTorqueScale_.size() != nJoints || jointTorqueOffset_.size() != nJoints)
+  {
+    mc_rtc::log::warning("[CollabPegInHoleController] joint_torque_correction needs {} scales and offsets (got {} and "
+                         "{}), disabled",
+                         nJoints, jointTorqueScale_.size(), jointTorqueOffset_.size());
+    jointTorqueCorrection_ = false;
+    jointTorqueScale_.assign(nJoints, 1.0);
+    jointTorqueOffset_.assign(nJoints, 0.0);
+  }
+  else if(jointTorqueCorrection_)
+  {
+    mc_rtc::log::info("[CollabPegInHoleController] Joint torque correction on: scale {}, offset {}", jointTorqueScale_,
+                      jointTorqueOffset_);
   }
   postureHome = makePostureMap(initial_posture);
   mc_rtc::log::info("[CollabPegInHoleController] tool_frame={}, ft_sensor={}, insertion_frame={}", tool_frame,
@@ -570,6 +654,24 @@ void CollabPegInHoleController::updateHoming()
   }
 }
 
+bool CollabPegInHoleController::runObserverPipelines()
+{
+  // The EncoderObserver copies robot().jointTorques() into the real robot inside the pipelines,
+  // and the external-forces observer reads it from there, so this is the last point where a
+  // correction reaches the residual. The sensor data is rewritten in place: tauIn in the log
+  // then shows the corrected values, and collab_tau_raw what the arm sent.
+  auto & tau = robot().data()->jointTorques;
+  jointTorquesRaw_ = tau;
+  if(jointTorqueCorrection_ && tau.size() == jointTorqueScale_.size())
+  {
+    for(std::size_t i = 0; i < tau.size(); ++i)
+    {
+      tau[i] = jointTorqueScale_[i] * tau[i] + jointTorqueOffset_[i];
+    }
+  }
+  return mc_control::fsm::Controller::runObserverPipelines();
+}
+
 bool CollabPegInHoleController::run()
 {
   updateHoming();
@@ -581,6 +683,10 @@ bool CollabPegInHoleController::run()
   // Deliberately BEFORE conditionExternalTorques(): this is an observation of what the two people
   // did and belongs in the demonstrations unaltered. The saturation below exists to keep the QP
   // solvable, and must not rewrite the dataset.
+  //
+  // The residual re-zeroing is the exception, and runs first: it corrects the estimate itself
+  // (a sensor bias, not a person), and the trigger reads externalWrench_. Off unless configured.
+  updateResidualBias();
   externalWrench_ = computeExternalWrench();
 
   // Now bound what the solver is told. The dynamics constraint takes tau_ext as a KNOWN term of
@@ -681,6 +787,46 @@ void CollabPegInHoleController::applySimForceSensorCalibration()
   mc_rtc::log::success("[CollabPegInHoleController] mc_mujoco detected: loaded the simulation F/T calibration for '{}' "
                        "from '{}', overriding the robot calibration the module had loaded.",
                        ft_sensor, simFile.string());
+}
+
+void CollabPegInHoleController::updateResidualBias()
+{
+  residualBiasUpdating_ = false;
+  const Eigen::Index nrDof = robot().mb().nrDof();
+  // Only while the observer is writing the external torques: the subtraction below starts from
+  // its fresh estimate, never from what the robots hold, so it cannot pile up tick after tick.
+  const bool estimating = estimatorAvailable() && datastore().call<bool>("EF_Estimator::isActive");
+  if(!residualRezero_ || !estimating)
+  {
+    residualBias_.setZero(nrDof);
+    residualStillFor_ = 0.0;
+    return;
+  }
+  if(residualBias_.size() != nrDof)
+  {
+    residualBias_.setZero(nrDof);
+  }
+
+  // Still means every joint, not just the end-effector: a holding plate leaves the elbow free to
+  // swivel, and a moving arm's residual carries dynamics, not bias.
+  double speed = 0.0;
+  for(double v : robot().encoderVelocities())
+  {
+    speed = std::max(speed, std::abs(v));
+  }
+  const bool holding = eeInSolver_ && !dualFree_;
+  residualStillFor_ = (holding && speed < residualRezeroStillVelocity_) ? residualStillFor_ + timeStep : 0.0;
+  if(residualStillFor_ >= residualRezeroStillTime_)
+  {
+    const Eigen::VectorXd residual = datastoreVector("EF_Estimator::getResidualOnly", nrDof);
+    const double a = 1.0 - std::exp(-timeStep / std::max(1e-3, residualRezeroTime_));
+    residualBias_ += a * (residual - residualBias_);
+    residualBiasUpdating_ = true;
+  }
+
+  const Eigen::VectorXd corrected = datastoreVector("EF_Estimator::getExternalTorques", nrDof) - residualBias_;
+  robot().setExternalTorques(corrected);
+  realRobot().setExternalTorques(corrected);
 }
 
 void CollabPegInHoleController::conditionExternalTorques()
@@ -896,6 +1042,134 @@ void CollabPegInHoleController::switchToCompliantState()
   mc_rtc::log::success("[CollabPegInHoleController] Compliant state - torque controlled, hand-guidable");
 }
 
+void CollabPegInHoleController::requestDeinsert()
+{
+  if(requestedState_ != "Compliant" || !eeInSolver_)
+  {
+    mc_rtc::log::warning("[CollabPegInHoleController] De-insert requested outside the Compliant state - ignored.");
+    return;
+  }
+  requestState("Deinsert");
+}
+
+void CollabPegInHoleController::switchToDeinsertState()
+{
+  // Stays in torque control with the estimator on, like Compliant: dropping to position control
+  // here would step the arm's command at the one moment the plate is still on the pegs.
+  if(!eeInSolver_)
+  {
+    solver().addTask(compEETask);
+    eeInSolver_ = true;
+  }
+  // Latch the target where the plate is now. Only the height is held: the plate floats sideways
+  // exactly as when freed (no spring, feed-forward of the disturbance on), so the pegs guide it
+  // out. Holding x and y stiff kept the plate's 9.4 N sideways preload on the pegs throughout the
+  // first lift on the arm (2026-10-30) and it bound at 19 mm.
+  dualFree_ = false;
+  compEETask->reset();
+  Eigen::Vector6d gamma = Eigen::Vector6d::Zero();
+  gamma(3) = gamma(4) = 1.0;
+  compEETask->setComplianceVector(gamma);
+  deinsertStart_ = compEETask->positionTask->position();
+  deinsertLateralStiffness_ = currentEEStiffness_;
+  deinsertLateralDamping_ = currentEEDamping_;
+  deinsertTime_ = 0.0;
+  deinsertOffset_ = 0.0;
+  deinsertBackingOff_ = false;
+  deinserting_ = true;
+  requestState("Deinsert");
+  mc_rtc::log::success("[CollabPegInHoleController] De-insert: lifting the plate {:.0f} mm straight up in {:.1f} s",
+                       1000.0 * deinsertHeight_, deinsertDuration_);
+}
+
+void CollabPegInHoleController::updateDeinsert()
+{
+  if(!deinserting_)
+  {
+    return;
+  }
+  // Same ramp as the dual compliance's layer 4: gains never step, whichever state the plate was in.
+  const double ga = std::exp(-timeStep / std::max(1e-3, gainTransitionTime_));
+  const double orientationDamping = eeFreeOrientationDamping_ < 0.0 ? eeFreeDamping_ : eeFreeOrientationDamping_;
+  currentEEStiffness_ = ga * currentEEStiffness_ + (1.0 - ga) * eeHoldStiffness_;
+  currentEEDamping_ = ga * currentEEDamping_ + (1.0 - ga) * eeHoldDamping_;
+  deinsertLateralStiffness_ = ga * deinsertLateralStiffness_;
+  deinsertLateralDamping_ = ga * deinsertLateralDamping_ + (1.0 - ga) * eeFreeDamping_;
+  currentEEOrientationStiffness_ = ga * currentEEOrientationStiffness_ + (1.0 - ga) * deinsertOrientationStiffness_;
+  currentEEOrientationDamping_ = ga * currentEEOrientationDamping_ + (1.0 - ga) * orientationDamping;
+  compEETask->positionTask->setGains(
+      Eigen::Vector3d(deinsertLateralStiffness_, deinsertLateralStiffness_, currentEEStiffness_),
+      Eigen::Vector3d(deinsertLateralDamping_, deinsertLateralDamping_, currentEEDamping_));
+  compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+
+  // Vertical only: a sideways force is what the plate is now free to move away from, and pegs that
+  // bind pull straight down on the plate (they are downstream of the sensor).
+  const double verticalForce =
+      robot().hasForceSensor(ft_sensor) ? robot().forceSensor(ft_sensor).worldWrenchWithoutGravity(robot()).force().z()
+                                        : 0.0;
+  const Eigen::Vector3d up = Eigen::Vector3d::UnitZ();
+  const double height = robot().frame(tool_frame).position().translation().z();
+
+  if(deinsertBackingOff_)
+  {
+    // Lower the target until the pegs let go, rather than releasing the plate under load: freeing
+    // it at 30 N dropped it 11 mm on the arm.
+    deinsertOffset_ = std::max(0.0, deinsertOffset_ - deinsertBackoffSpeed_ * solver().dt());
+    compEETask->positionTask->position(deinsertStart_ + deinsertOffset_ * up);
+    if(std::abs(verticalForce) < dualForceEnter_ || deinsertOffset_ <= 0.0)
+    {
+      mc_rtc::log::info("[CollabPegInHoleController] De-insert backed off to {:.0f} mm ({:.1f} N), back to Compliant",
+                        1000.0 * deinsertOffset_, verticalForce);
+      stopDeinsert();
+      compEETask->positionTask->reset();
+      requestState("Compliant");
+    }
+    return;
+  }
+
+  deinsertTime_ += solver().dt();
+  const double T = deinsertDuration_;
+  const double u = std::min(deinsertTime_ / T, 1.0);
+  // Quintic minimum-jerk, as in updateHoming(), with its velocity and acceleration fed forward.
+  const double s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+  const double sd = u * u * (30.0 + u * (-60.0 + 30.0 * u)) / T;
+  const double sdd = u * (60.0 + u * (-180.0 + 120.0 * u)) / (T * T);
+  deinsertOffset_ = s * deinsertHeight_;
+  compEETask->positionTask->position(deinsertStart_ + deinsertOffset_ * up);
+  compEETask->positionTask->refVel(sd * deinsertHeight_ * up);
+  Eigen::Vector6d accel = Eigen::Vector6d::Zero();
+  accel.tail<3>() = sdd * deinsertHeight_ * up;
+  compEETask->refAccel(accel);
+
+  const double error = std::abs(deinsertStart_.z() + deinsertOffset_ - height);
+  if(std::abs(verticalForce) > deinsertMaxForce_ || error > deinsertMaxError_)
+  {
+    mc_rtc::log::warning("[CollabPegInHoleController] De-insert abandoned at {:.0f} mm (vertical force {:.1f} N, "
+                         "height error {:.0f} mm): backing off",
+                         1000.0 * deinsertOffset_, verticalForce, 1000.0 * error);
+    compEETask->positionTask->refVel(Eigen::Vector3d::Zero());
+    compEETask->refAccel(Eigen::Vector6d::Zero());
+    deinsertOffset_ = std::max(0.0, height - deinsertStart_.z());
+    deinsertBackingOff_ = true;
+    return;
+  }
+  if(deinsertTime_ >= T + 0.2)
+  {
+    mc_rtc::log::success("[CollabPegInHoleController] De-insert done ({:.0f} mm), {}", 1000.0 * deinsertOffset_,
+                         deinsertHomeAfter_ ? "homing" : "back to Compliant");
+    stopDeinsert();
+    requestState(deinsertHomeAfter_ ? "Initial" : "Compliant");
+  }
+}
+
+void CollabPegInHoleController::stopDeinsert()
+{
+  deinserting_ = false;
+  deinsertBackingOff_ = false;
+  compEETask->positionTask->refVel(Eigen::Vector3d::Zero());
+  compEETask->refAccel(Eigen::Vector6d::Zero());
+}
+
 void CollabPegInHoleController::holdEndEffector()
 {
   compEETask->reset();
@@ -979,10 +1253,21 @@ sva::ForceVecd CollabPegInHoleController::wrenchFromTorques(const Eigen::VectorX
     return sva::ForceVecd::Zero();
   }
 
-  // tau = J^T * w  ->  solve for the 6D wrench w = [couple; force] (least squares).
+  // tau = J^T * w  ->  solve for the 6D wrench w = [couple; force] (least squares), damped when
+  // wrench_damping > 0: w = (J J^T + lambda^2 I)^-1 J tau.
   Eigen::MatrixXd fullJ = Eigen::MatrixXd::Zero(6, nrDof);
   extWrenchJac_->fullJacobian(robot().mb(), extWrenchJac_->jacobian(robot().mb(), robot().mbc()), fullJ);
-  const Eigen::Vector6d w = fullJ.transpose().completeOrthogonalDecomposition().solve(tau);
+  Eigen::Vector6d w;
+  if(wrenchDamping_ > 0.0)
+  {
+    const Eigen::Matrix6d JJt =
+        fullJ * fullJ.transpose() + wrenchDamping_ * wrenchDamping_ * Eigen::Matrix6d::Identity();
+    w = JJt.ldlt().solve(fullJ * tau);
+  }
+  else
+  {
+    w = fullJ.transpose().completeOrthogonalDecomposition().solve(tau);
+  }
   sva::ForceVecd extW(w);
   // Express in world, as the estimator does for its own fused wrench.
   const auto R = robot().bodyPosW(tool_frame).rotation();
@@ -1042,7 +1327,12 @@ void CollabPegInHoleController::updateDualCompliance()
   // alone, re-latch the end-effector earlier, and cost the accuracy that
   // dual_force_exit / combined stiffness buys. Added to the norm, not to the estimate: the
   // observer's channels stay a record of what the world did.
-  currentWrenchNorm_ = useFtTrigger ? ftNorm : (externalWrench_.vector().norm() + policyWrenchNorm_);
+  //
+  // With trigger_source 'ft' the policy's term is added too. That is the real-arm setting for a
+  // policy run: nobody is person A, so the residual channel holds only the joint torque sensors'
+  // 1-2 N of error, and B's F/T plus the policy's own (exactly known) force is the trigger the
+  // simulation effectively had -- which is what lets the thresholds come down near its 1.0/0.3 N.
+  currentWrenchNorm_ = (useFtTrigger ? ftNorm : externalWrench_.vector().norm()) + policyWrenchNorm_;
 
   // A sustained exact zero means the trigger source is not being fed, not a real measurement.
   if(currentWrenchNorm_ == 0.0)
@@ -1883,7 +2173,7 @@ void CollabPegInHoleController::startEpisode()
     mc_rtc::log::warning("[CollabPegInHoleController] Episode {} was still recording - closing it before starting a "
                          "new one (it keeps the outcome '{}').",
                          episodeId_, episodeOutcome_);
-    stopEpisode();
+    stopEpisode(false);
   }
   ++episodeId_;
   recording_ = true;
@@ -1938,7 +2228,7 @@ void CollabPegInHoleController::markEpisode(const std::string & label)
   mc_rtc::log::info("[CollabPegInHoleController] Episode {} labelled '{}'", episodeId_, label);
 }
 
-void CollabPegInHoleController::stopEpisode()
+void CollabPegInHoleController::stopEpisode(bool deinsertOnSuccess)
 {
   if(!recording_)
   {
@@ -1959,6 +2249,11 @@ void CollabPegInHoleController::stopEpisode()
   datastore().assign<bool>("Recording", recording_);
   datastore().assign<std::string>("EpisodeLabel", episodeLabel_);
   mc_rtc::log::info("[CollabPegInHoleController] Episode {} stopped (outcome '{}')", episodeId_, episodeOutcome_);
+  // After the episode is closed, so the lift is never part of a recorded demonstration.
+  if(deinsertOnSuccess && deinsertOnSuccess_ && episodeOutcome_ == "success")
+  {
+    requestDeinsert();
+  }
 }
 
 bool CollabPegInHoleController::estimatorAvailable() const
@@ -2017,13 +2312,48 @@ void CollabPegInHoleController::addGui()
       {"Collab", "Mode"},
       mc_rtc::gui::Label("Current mode", [this]() { return datastore().get<std::string>("ControlMode"); }),
       mc_rtc::gui::Button("Go to Initial", [this]() { requestState("Initial"); }),
-      mc_rtc::gui::Button("Go to Compliant", [this]() { requestState("Compliant"); }));
+      mc_rtc::gui::Button("Go to Compliant", [this]() { requestState("Compliant"); }),
+      mc_rtc::gui::Button("De-insert (lift straight up)", [this]() { requestDeinsert(); }),
+      mc_rtc::gui::Label("De-inserting", [this]() { return deinserting_ ? "yes" : "no"; }));
+
+  gui()->addElement(
+      {"Collab", "De-insert"},
+      mc_rtc::gui::Checkbox(
+          "Lift after a successful stop", [this]() { return deinsertOnSuccess_; },
+          [this]() { deinsertOnSuccess_ = !deinsertOnSuccess_; }),
+      mc_rtc::gui::NumberInput(
+          "Height [m]", [this]() { return deinsertHeight_; },
+          [this](double v) { deinsertHeight_ = std::clamp(v, 0.0, 0.25); }),
+      mc_rtc::gui::NumberInput(
+          "Duration [s]", [this]() { return deinsertDuration_; },
+          [this](double v) { deinsertDuration_ = std::max(0.5, v); }),
+      mc_rtc::gui::NumberInput(
+          "Back off above vertical force [N]", [this]() { return deinsertMaxForce_; },
+          [this](double v) { deinsertMaxForce_ = std::max(1.0, v); }),
+      mc_rtc::gui::NumberInput(
+          "Orientation stiffness", [this]() { return deinsertOrientationStiffness_; },
+          [this](double v) { deinsertOrientationStiffness_ = std::max(0.0, v); }),
+      mc_rtc::gui::Checkbox(
+          "Home afterwards", [this]() { return deinsertHomeAfter_; },
+          [this]() { deinsertHomeAfter_ = !deinsertHomeAfter_; }));
 
   gui()->addElement(
       {"Collab", "Compliance"},
       mc_rtc::gui::Checkbox(
           "Posture compliant", [this]() { return postureCompliance(); },
           [this]() { postureCompliance(!postureCompliance()); }),
+      // Switching it makes a step in the torques the observer integrates: the residual settles
+      // within ~0.25 s at residual_gain 20, so flip it with the end-effector holding.
+      mc_rtc::gui::Checkbox(
+          "Joint torque correction", [this]() { return jointTorqueCorrection_; },
+          [this]() { jointTorqueCorrection_ = !jointTorqueCorrection_; }),
+      mc_rtc::gui::Checkbox(
+          "Re-zero residual while still", [this]() { return residualRezero_; },
+          [this]() { residualRezero_ = !residualRezero_; }),
+      mc_rtc::gui::Label("Residual re-zeroing now", [this]() { return residualBiasUpdating_ ? "yes" : "no"; }),
+      mc_rtc::gui::NumberInput(
+          "Wrench damping", [this]() { return wrenchDamping_; },
+          [this](double v) { wrenchDamping_ = std::max(0.0, v); }),
       mc_rtc::gui::Label("EE free (dual compliance)", [this]() { return dualFree_ ? "yes" : "no"; }),
       mc_rtc::gui::Label("Trigger source", [this]() { return triggerSource_; }),
       mc_rtc::gui::Label("Trigger norm (raw)", [this]() { return currentWrenchNorm_; }),
@@ -2259,6 +2589,14 @@ void CollabPegInHoleController::addLog()
   logger().addLogEntry("collab_ee_orientation_stiffness", this,
                        [this]() -> double { return currentEEOrientationStiffness_; });
   logger().addLogEntry("collab_ee_orientation_compliant", this, [this]() -> bool { return eeOrientationCompliant_; });
+  logger().addLogEntry("collab_tau_correction", this, [this]() -> bool { return jointTorqueCorrection_; });
+  logger().addLogEntry("collab_residual_bias", this, [this]() -> const Eigen::VectorXd & { return residualBias_; });
+  logger().addLogEntry("collab_residual_bias_updating", this, [this]() -> bool { return residualBiasUpdating_; });
+  logger().addLogEntry("collab_deinserting", this, [this]() -> bool { return deinserting_; });
+  logger().addLogEntry("collab_deinsert_offset", this, [this]() { return deinsertOffset_; });
+  logger().addLogEntry("collab_deinsert_backing_off", this, [this]() -> bool { return deinsertBackingOff_; });
+  logger().addLogEntry("collab_wrench_damping", this, [this]() -> double { return wrenchDamping_; });
+  logger().addLogEntry("collab_tau_raw", this, [this]() -> const std::vector<double> & { return jointTorquesRaw_; });
   logger().addLogEntry("collab_ft_wrench_norm_nograv", this,
                        [this]() -> double
                        {

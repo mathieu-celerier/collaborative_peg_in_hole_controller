@@ -46,12 +46,33 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
 
   bool run() override;
 
+  /** Applies the joint-torque correction (see `jointTorqueCorrection_`), then runs the observers.
+   * It has to be here: the pipelines run before run(), and they are what reads the torques. */
+  bool runObserverPipelines() override;
+
   void reset(const mc_control::ControllerResetData & reset_data) override;
 
   /** Enter the stiff, position-controlled homing state. */
   void switchToInitialState();
   /** Enter the fully-compliant, torque-controlled collaboration state. */
   void switchToCompliantState();
+  /** Enter the de-insertion lift: the plate rises straight up by `deinsertHeight_`, stiff in
+   * height only. It floats sideways and keeps a spring on its orientation, so the pegs guide it
+   * out along their axis before homing moves it sideways.
+   * Entered from Compliant only, by a successful "Stop episode" (if enabled) or the GUI. */
+  void switchToDeinsertState();
+  /** Advance the lift by one control cycle; requests the next state once it is done or aborted. */
+  void updateDeinsert();
+  /** Drop the lift's feed-forward on leaving the state, however it is left. */
+  void stopDeinsert();
+  /** Ask for the lift from the Compliant state; warns and does nothing from any other. */
+  void requestDeinsert();
+  /** Limits above which a lift is abandoned, normally from the configuration. */
+  void deinsertLimits(double maxForce, double maxError)
+  {
+    deinsertMaxForce_ = maxForce;
+    deinsertMaxError_ = maxError;
+  }
 
   /** FSM coordination: which mode the operator has requested. */
   void requestState(const std::string & state);
@@ -101,7 +122,9 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
 
   void startEpisode();
   void markEpisode(const std::string & label);
-  void stopEpisode();
+  /** `deinsertOnSuccess`: with `deinsert.on_success` set, a "success" outcome hands over to the
+   * de-insertion lift. False when the stop only closes an episode about to be replaced. */
+  void stopEpisode(bool deinsertOnSuccess = true);
 
   /** Evaluate the behaviour-cloned partner and inject its force at the task level.
    *
@@ -522,6 +545,10 @@ private:
    * saturate, on both robot() and realRobot(). Logged and recorded signals are read before this
    * runs, so it changes what the QP acts on and nothing else. */
   void conditionExternalTorques();
+  /** Re-zero the residual while the arm holds still (see `residualRezero_`): track the residual
+   * channel's bias while holding, and remove it from the external torques of robot() and
+   * realRobot(). Runs before the wrench is reconstructed, so the trigger sees the result. */
+  void updateResidualBias();
   // Toggle the ExternalForcesObserver feedback on/off if the observer is in the pipeline.
   void setEstimatorActive(bool active);
   bool estimatorAvailable() const;
@@ -586,6 +613,24 @@ private:
   /** Drop the homing feed-forward, so no state after homing inherits a reference velocity. */
   void clearHomingRefs();
 
+  // De-insertion lift after a successful episode (real arm). Off by default: the simulated
+  // partner also marks success and stops episodes, and the datasets must not change.
+  bool deinsertOnSuccess_ = false;
+  double deinsertHeight_ = 0.08; // m, straight up in the world frame
+  double deinsertDuration_ = 3.0; // s, minimum-jerk
+  double deinsertMaxForce_ = 30.0; // N, vertical and gravity-free, before the lift is abandoned
+  double deinsertMaxError_ = 0.03; // m of height error before the lift is abandoned
+  double deinsertOrientationStiffness_ = 30.0; // spring on the latched orientation during the lift
+  double deinsertBackoffSpeed_ = 0.02; // m/s, lowering the target after an abandoned lift
+  bool deinsertBackingOff_ = false;
+  double deinsertLateralStiffness_ = 0.0; // ramps to 0 from whatever the plate had on entry
+  double deinsertLateralDamping_ = 0.0; // ramps to ee_free_damping
+  bool deinsertHomeAfter_ = true; // home once lifted; otherwise back to Compliant
+  bool deinserting_ = false;
+  double deinsertTime_ = 0.0;
+  double deinsertOffset_ = 0.0; // current commanded rise, logged
+  Eigen::Vector3d deinsertStart_ = Eigen::Vector3d::Zero();
+
   // Dual-compliance (force-triggered EE freeing) parameters and state.
   double dualForceEnter_ = 5.0; // wrench norm (N / Nm) above which the EE frees up
   double dualForceExit_ = 2.0; // wrench norm below which the EE re-stiffens
@@ -598,6 +643,39 @@ private:
    * back to it, while the translation still floats. Negative damping means eeFreeDamping_. */
   double eeFreeOrientationStiffness_ = 0.0;
   double eeFreeOrientationDamping_ = -1.0;
+  /** Per-joint calibration of the measured joint torques, in refJointOrder: the observers see
+   * scale * tau + offset instead of the raw reading. Fitted on still poses, where the residual
+   * should vanish, so it absorbs a torque-sensor gain error and a model mass error alike (the two
+   * look the same at rest). Off by default: simulated torques need none, and the real arm's
+   * values live in the user configuration. Only the controller side sees the corrected values;
+   * mc_kortex's torque loop keeps reading the raw sensors. */
+  bool jointTorqueCorrection_ = false;
+  std::vector<double> jointTorqueScale_;
+  std::vector<double> jointTorqueOffset_;
+  /** This tick's torques as the sensors gave them, before the correction. */
+  std::vector<double> jointTorquesRaw_;
+  /** Mass (kg) added at the centre of mass of named bodies, for an arm heavier than its URDF.
+   * Unlike `jointTorqueCorrection_`, this keeps the QP, the observer and mc_kortex's torque loop
+   * consistent: only the model changes, every torque stays what the sensors read. */
+  std::map<std::string, double> extraBodyMasses_;
+  /** Damping of the least-squares inversion in wrenchFromTorques(). 0 (the default) is the plain
+   * pseudo-inverse. Above 0 it caps the gain along a near-singular direction: with the elbow
+   * close to straight the smallest singular value of the 6x7 Jacobian falls to ~0.03 and a
+   * 1 N.m error on the shoulder reads as 6 N on the plate. */
+  double wrenchDamping_ = 0.0;
+  /** Re-zeroing of the residual (person A) channel while the end-effector holds and the arm is
+   * still. The joint torque sensors leave a pose-dependent error of a few tenths of a N.m, worth
+   * 1.5-3 N on the plate; at each stop the bias moves toward the residual with this time
+   * constant. The F/T channel is untouched. Cost: a steady push on the ARM (not the plate) while
+   * it holds is zeroed too, then reads as an opposite push once released, until the next stop
+   * re-zeroes. Off by default. */
+  bool residualRezero_ = false;
+  double residualRezeroTime_ = 2.0; // s, time constant of the bias update
+  double residualRezeroStillTime_ = 1.0; // s the arm must be still before the bias updates
+  double residualRezeroStillVelocity_ = 0.005; // rad/s, joint speed below which the arm is still
+  double residualStillFor_ = 0.0;
+  bool residualBiasUpdating_ = false;
+  Eigen::VectorXd residualBias_;
   /** Whether freeing the end-effector also frees the plate's orientation in the 6d task.
    *
    * The default matches the shipped yaml, which is false. It used to be true, justified by
