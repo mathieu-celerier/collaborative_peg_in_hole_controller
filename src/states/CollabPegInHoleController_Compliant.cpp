@@ -23,6 +23,11 @@ bool CollabPegInHoleController_Compliant::run(mc_control::fsm::Controller & ctl_
     output("GoToDeinsert");
     return true;
   }
+  if(ctl.requestedState() == "Align")
+  {
+    output("GoToAlign");
+    return true;
+  }
   // Force-triggered dual compliance: free the end-effector while a force is applied.
   ctl.updateDualCompliance();
   return false;

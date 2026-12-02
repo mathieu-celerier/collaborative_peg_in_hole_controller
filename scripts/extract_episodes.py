@@ -157,6 +157,29 @@ VECTOR_METADATA = {
     # closing is (hole - peg), and obs/insertion_pose only gives the hole. Without it an
     # .npz is not self-contained and episodes from different placements cannot be pooled.
     "peg_target": "sim_human_target",
+    # Real data collection, read at the episode's first sample: the pulse drawn for it
+    # ([planned, peak N, duration s, direction offset rad]), the randomised start it began from
+    # ([kind, dx, dy, dz] m from home; kind 0 home, 1 random, 2 near-peg), and the seat the pulse trigger measured against.
+    "pulse_plan": "collab_pulse_plan",
+    "start_offset": "collab_start_offset",
+    "collection_seat": "collab_collection_seat",
+}
+
+# The collection pulse, per sample, under disturbance/: a force OUR controller applied to the
+# plate, world frame. Neither an observation (the policy will never be pushed by it) nor a
+# label (it is not person A's); kept so that training can mask the samples it acts on and an
+# analysis can find the recoveries. Plain striding: the raised cosine is already smooth.
+DISTURBANCE_ENTRIES = {
+    "pulse_force": "collab_pulse_force",
+    "pulse_active": "collab_pulse_active",
+    "pulse_test": "collab_pulse_test",
+}
+
+# Per sample, under measured/: the encoders' tool pose. In position control obs/tool_pose is the
+# commanded pose (the solver runs open-loop); this is where the plate actually was. The same
+# as obs/tool_pose in torque control. Absent from logs before 2026-11-12.
+MEASURED_ENTRIES = {
+    "tool_pose": "collab_tool_pose_measured",
 }
 
 METADATA_ENTRIES = {
@@ -164,6 +187,9 @@ METADATA_ENTRIES = {
     "ft_sensor": "collab_meta_ft_sensor",
     "insertion_frame": "collab_meta_insertion_frame",
     "trigger_source": "collab_meta_trigger_source",
+    # "Torque" or "Position" (compliant_control_mode): absent from logs before 2026-11-12, which
+    # were all torque.
+    "control_mode": "collab_meta_control_mode",
     "residual_gain": "collab_meta_residual_gain",
     "dual_force_enter": "collab_meta_dual_force_enter",
     "dual_force_exit": "collab_meta_dual_force_exit",
@@ -496,6 +522,24 @@ def extract(episode, data, args):
         out["target/" + name] = decimate(values[sl], factor, False)
         out["columns/" + name] = np.array(columns)
 
+    for name, entry in DISTURBANCE_ENTRIES.items():
+        values, columns = gather(data, entry)
+        if values is None:
+            continue
+        out["disturbance/" + name] = decimate(values[sl], factor, False)
+        out["columns/" + name] = np.array(columns)
+
+    for name, entry in MEASURED_ENTRIES.items():
+        values, columns = gather(data, entry)
+        if values is None:
+            continue
+        out["measured/" + name] = decimate(values[sl], factor, False)
+
+    # Unix time of each kept sample (collab_wall_time, the PC's clock), plain striding: the key
+    # to the session video recorded on the same PC (learning repo, scripts/video_clips.py).
+    wall, _ = gather(data, "collab_wall_time")
+    if wall is not None:
+        out["wall_time"] = decimate(wall[sl], factor, False)[:, 0]
     out["episode_id"] = episode.id
     out["outcome"] = episode.outcome
     out["dt"] = dt * factor

@@ -15,8 +15,10 @@
 #include <array>
 #include <complex>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,10 @@
 struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_control::fsm::Controller
 {
   CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm, double dt, const mc_rtc::Configuration & config);
+  /** Tears the active state down while this class's members still exist: the base destructor
+   * does it too, but only after compEETask and the rest are gone, and the Align and Deinsert
+   * teardowns use them (heap corruption on exit in either state). */
+  ~CollabPegInHoleController() override;
 
   bool run() override;
 
@@ -73,6 +79,105 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
     deinsertMaxForce_ = maxForce;
     deinsertMaxError_ = maxError;
   }
+
+  /** Fixture alignment (real arm): the plate is carried, stiff in all six axes, to
+   * `alignHover_` above the tool pose at which a chosen training placement seats (the
+   * `align.targets` list), and held there, so the peg fixture can be slid under the plate's
+   * holes. Entered from Compliant, or from Initial via Compliant; refused while recording.
+   * A move that meets more than `align.max_force` on the F/T or falls `align.max_error` behind
+   * retreats to where it started, and stops in place if the retreat is blocked too. */
+  void requestAlign();
+  void switchToAlignState();
+  /** Advance the move by one control cycle; holds the last target once it is reached. */
+  void updateAlign();
+  /** Drop the move's feed-forward on leaving the state, however it is left. */
+  void stopAlign();
+  /** Limits above which an alignment move is abandoned, normally from the configuration. */
+  void alignLimits(double maxForce, double maxError)
+  {
+    alignMaxForce_ = maxForce;
+    alignMaxError_ = maxError;
+  }
+  /** The tool frame's offset from the selected training seat: world x, y, z (m) and the yaw
+   * about the world vertical (rad). Read with the plate seated on the real pegs, minus this is
+   * how far the fixture has to move. */
+  Eigen::Vector4d alignOffset() const;
+  /** The pose the alignment move is aiming for: the selected seat raised by `alignHover_`. */
+  sva::PTransformd alignHoverPose() const;
+  const std::string & alignStatus() const
+  {
+    return alignStatus_;
+  }
+  /** Free the plate vertically while it is held over the seat: x, y and the orientation stay
+   * stiff on the seat, z gets no spring and the disturbance feed-forward, so the plate can be
+   * pushed down by hand onto the pegs. It only goes in if the fixture is right in x, y and yaw;
+   * the lowest tool height reached is recorded to check the fixture's height. Only once the
+   * plate has reached its hover pose; turning it off holds the height it is at. */
+  void alignVerticalFree(bool free);
+  bool alignVerticalFree() const
+  {
+    return alignVerticalFree_;
+  }
+  /** Lowest tool-frame height reached since the vertical axis was last freed (NaN if never). */
+  double alignLowestZ() const
+  {
+    return alignLowestZ_;
+  }
+
+  /** Randomised start (real data collection, `collection.start_range`): carry the plate, stiff,
+   * with the Align move, to the home tool pose plus a uniform draw in +-start_range (world x, y,
+   * z; orientation unchanged), and hold it there for "Start episode". From Initial (after
+   * homing) or Compliant; refused while recording. The draw is logged (collab_start_offset)
+   * and stays attached to the episodes started from it until the arm homes again. */
+  void requestRandomStart();
+  /** The Episode tab's "Go to start pose": requestRandomStart() when randomStart_ is on, else
+   * the same stiff move to the home tool pose itself (logged as offset [0, 0, 0, 0]). Also
+   * accepted during the de-insert lift, which it then follows. */
+  void requestStartPose();
+  /** The Episode tab's Success / Failure: label and stop in one press (the lift and the move to
+   * the next start follow a success when they are ticked). */
+  void finishEpisode(const std::string & outcome);
+  /** One line telling the operator what to do next, from the state the controller is in. */
+  std::string episodeStep() const;
+
+  /** Collection disturbance (real data collection, `collection.pulse`): a short, capped,
+   * horizontal force pulse on the plate, near the end of the approach, so the dyad has to
+   * recover from a landing off the hole. Decided per episode at startEpisode() (probability,
+   * peak, duration, direction), fired once when the tool comes within `trigger_height` above and
+   * `trigger_radius` beside the collection seat. Raised-cosine profile, applied at the tool
+   * frame through the same joint-space route as the policy's force (refAccel_, Gamma by hand),
+   * and added to the free/hold trigger like the policy's force. It never enters
+   * externalTorques(), so it is not in either person's channel -- the hands-off test checks
+   * that this holds on the real arm. Called every tick from run(), after updatePolicyPartner(). */
+  void updateCollectionPulse();
+  /** Fire one pulse now (GUI, hands-off leak test): the planned parameters' mean, a random
+   * direction. In Compliant only; allowed while recording, and flagged collab_pulse_test. */
+  void testPulse();
+  /** Latch the current tool position as the seat the pulse trigger is measured against: do it
+   * once per session with the plate seated on the pegs. */
+  void setCollectionSeat();
+  /** For tests and the GUI: the last randomised start ([randomised, dx, dy, dz]), the number of
+   * pulses fired, whether one is running, and how far the last one moved the plate sideways. */
+  const Eigen::Vector4d & startOffset() const { return startOffset_; }
+  const Eigen::Vector3d & collectionSeat() const { return collectionSeat_; }
+  const Eigen::Vector4d & pulsePlan() const { return pulsePlan_; }
+  bool nearPegStart() const { return startOffset_(0) > 1.5; }
+  int pulseCount() const { return pulseCount_; }
+  bool pulseActive() const { return pulseActive_; }
+  double pulseLastMove() const { return pulseLastMove_; }
+  const sva::PTransformd & homeToolPose() const { return homeToolPose_; }
+  bool deinsertOnSuccess() const { return deinsertOnSuccess_; }
+  /** Control mode of the compliant states (Compliant, Align, Deinsert): "Torque" (default) or
+   * "Position" (`compliant_control_mode`). Position runs the same tasks open-loop and sends the
+   * integrated joint positions, so the compliance becomes an admittance: the estimated external
+   * torques move the commanded state instead of the motors yielding. Takes effect at the next
+   * entry into Compliant. */
+  void compliantControlMode(const std::string & mode);
+  const std::string & compliantControlMode() const { return compliantControlMode_; }
+  /** Whether the compliant states drive the arm, in either control mode. ControlMode alone does not
+   * say: in position mode it reads "Position" in Initial and in Compliant alike. */
+  bool compliantStatesActive() const { return compliantStatesActive_; }
+  bool recording() const { return recording_; }
 
   /** FSM coordination: which mode the operator has requested. */
   void requestState(const std::string & state);
@@ -630,6 +735,114 @@ private:
   double deinsertTime_ = 0.0;
   double deinsertOffset_ = 0.0; // current commanded rise, logged
   Eigen::Vector3d deinsertStart_ = Eigen::Vector3d::Zero();
+
+  // Fixture alignment (see requestAlign()).
+  struct AlignTarget
+  {
+    std::string name;
+    Eigen::Vector3d position = Eigen::Vector3d::Zero();
+    /** World-to-tool rotation, as mc_rtc stores and logs it (collab_tool_pose). */
+    Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  };
+  std::vector<AlignTarget> alignTargets_;
+  std::size_t alignTarget_ = 0;
+  double alignHover_ = 0.04; // m above the seat
+  double alignSpeed_ = 0.05; // m/s, average along the straight-line move
+  double alignMinDuration_ = 3.0; // s, shortest move
+  double alignMaxForce_ = 15.0; // N, gravity-free F/T force norm
+  double alignMaxError_ = 0.03; // m, tracking error of the tool position
+  bool aligning_ = false;
+  bool alignPending_ = false; // requested from Initial: enter once Compliant is reached
+  bool alignRetreating_ = false;
+  double alignTime_ = 0.0;
+  double alignDuration_ = 0.0;
+  sva::PTransformd alignFrom_ = sva::PTransformd::Identity();
+  sva::PTransformd alignTo_ = sva::PTransformd::Identity();
+  std::string alignStatus_ = "idle";
+  bool alignVerticalFree_ = false;
+  double alignLowestZ_ = std::numeric_limits<double>::quiet_NaN();
+  /** Start a minimum-jerk move of the tool target from its current target to `to`. */
+  void startAlignSegment(const sva::PTransformd & to);
+  /** Where the Align move is going: the hover pose, or the randomised start. */
+  sva::PTransformd alignGoal() const
+  {
+    return alignCustom_ ? alignCustomPose_ : alignHoverPose();
+  }
+  /** Shared entry of requestAlign() and requestRandomStart(), once alignCustom_ is set. */
+  void enterAlign();
+  /** The Align move goes to alignCustomPose_ (the randomised start) instead of the hover. */
+  bool alignCustom_ = false;
+  sva::PTransformd alignCustomPose_ = sva::PTransformd::Identity();
+
+  // Randomised start (see requestRandomStart()).
+  Eigen::Vector3d startRange_ = Eigen::Vector3d(0.05, 0.05, 0.02); // m, half-ranges
+  /** Tool pose at the end of the last homing, the centre of the draw. */
+  sva::PTransformd homeToolPose_ = sva::PTransformd::Identity();
+  bool haveHomeToolPose_ = false;
+  /** Episode tab: start from a random draw (else from home), and go to the next start by itself
+   * after the lift that follows a success (`collection.random_start`, `next_start_after_lift`). */
+  bool randomStart_ = true;
+  bool nextStartAfterLift_ = true;
+  /** Near-peg starts (`collection.near_peg`): with `probability`, "Go to start pose" holds the
+   * plate `radius` beside and `height` above the collection seat, orientation as at home, instead
+   * of drawing around home. The correction is then in the demonstration by construction. The tips
+   * sit 22-27 mm above the seat, so a wrong seat would press the plate onto them: only with a seat
+   * set this session (or `trust_config_seat`, simulation), else the usual start is taken. */
+  bool nearPegEnabled_ = false;
+  double nearPegProbability_ = 0.25;
+  double nearPegRadiusMin_ = 0.02, nearPegRadiusMax_ = 0.04; // m
+  double nearPegHeightMin_ = 0.040, nearPegHeightMax_ = 0.045; // m above the seat
+  bool nearPegTrustConfigSeat_ = false;
+  bool nearPegSeatOk() const { return haveCollectionSeat_ && (collectionSeatSetHere_ || nearPegTrustConfigSeat_); }
+  /** Below this above the seat the plate may be on the pegs: no sideways move from there. */
+  static constexpr double nearPegMinHeight_ = 0.035; // m
+  /** Set by stopEpisode() when its lift is to be followed by the move to the next start. */
+  bool nextStartPending_ = false;
+  std::string compliantControlMode_ = "Torque";
+  /** True from the entry into Compliant until Initial, Align and Deinsert included. */
+  bool compliantStatesActive_ = false;
+  /** The tool frame as measured: realRobot()'s. Equal to robot()'s in torque control (closed
+   * loop); in position control robot() is the commanded state. */
+  sva::PTransformd measuredToolPose() const;
+  /** What the current Align move goes to, for the status lines ("random start", "home start"). */
+  std::string startPoseName_ = "random start";
+  /** [kind (0 home, 1 random, 2 near-peg), dx, dy, dz from home]: the last draw, cleared when the arm homes. */
+  Eigen::Vector4d startOffset_ = Eigen::Vector4d::Zero();
+
+  // Collection pulse (see updateCollectionPulse()). Off by default: simulated datasets unchanged.
+  bool pulseEnabled_ = false;
+  double pulseProbability_ = 0.5;
+  double pulseForceMin_ = 4.0, pulseForceMax_ = 8.0; // N, peak
+  double pulseDurationMin_ = 0.3, pulseDurationMax_ = 0.5; // s
+  /** Direction: the horizontal "away from the seat" direction at the moment it fires, turned by
+   * a uniform draw in +-spread. 180 deg (the default) is uniform over the circle. */
+  double pulseSpreadDeg_ = 180.0;
+  double pulseTriggerHeight_ = 0.045; // m above the seat (the tips sit ~22-27 mm above it)
+  double pulseTriggerRadius_ = 0.10; // m, horizontal distance to the seat
+  double pulseMinAge_ = 1.0; // s into the episode
+  int pulseSeed_ = -1; // < 0: from std::random_device, logged either way
+  std::mt19937 pulseRng_;
+  Eigen::Vector3d collectionSeat_ = Eigen::Vector3d::Zero();
+  bool haveCollectionSeat_ = false;
+  bool collectionSeatSetHere_ = false; // by the button this session, not from the config
+  /** This episode's draw: [planned (0/1), peak N, duration s, direction offset rad]. */
+  Eigen::Vector4d pulsePlan_ = Eigen::Vector4d::Zero();
+  bool pulseFired_ = false; // this episode's planned pulse has been fired
+  bool pulseActive_ = false;
+  bool pulseTest_ = false;
+  double pulseTime_ = 0.0;
+  double pulsePeak_ = 0.0;
+  double pulseDuration_ = 0.0;
+  Eigen::Vector3d pulseDir_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d pulseForce_ = Eigen::Vector3d::Zero();
+  Eigen::Vector6d pulseAccel_ = Eigen::Vector6d::Zero();
+  double pulseWrenchNorm_ = 0.0;
+  int pulseCount_ = 0;
+  /** Horizontal tool displacement over the pulse and 0.5 s after it: the GUI's tuning readout. */
+  Eigen::Vector3d pulseStartPos_ = Eigen::Vector3d::Zero();
+  double pulseReportLeft_ = 0.0;
+  double pulseLastMove_ = std::numeric_limits<double>::quiet_NaN();
+  void startPulse(double peak, double duration, double dirOffset, bool test);
 
   // Dual-compliance (force-triggered EE freeing) parameters and state.
   double dualForceEnter_ = 5.0; // wrench norm (N / Nm) above which the EE frees up
