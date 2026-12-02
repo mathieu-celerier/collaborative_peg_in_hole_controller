@@ -621,6 +621,7 @@ void SimHumanPartner::init(mc_control::MCGlobalController & controller, const mc
   robot_ = config("robot", controller.controller().robot().name());
   config("enabled", enabled_);
   config("auto_episodes", autoEpisodes_);
+  config("follow_recording", followRecording_);
   config("resume_after", resumeAfter_);
   if(resumeAfter_ < 0)
   {
@@ -751,7 +752,7 @@ void SimHumanPartner::before(mc_control::MCGlobalController & controller)
   }
 
   auto & ctl = controller.controller();
-  const auto & robot = ctl.robot(robot_);
+  const auto & robot = measuredRobot(ctl);
   // Logged every tick, not only while recording: where the hole *starts* is what decides
   // whether the peg was placed somewhere the arm can reach it by descending, and that is
   // read off the log before any episode runs.
@@ -765,8 +766,9 @@ void SimHumanPartner::before(mc_control::MCGlobalController & controller)
   // With episodes driven automatically the partners act only while recording: pushing on a
   // stiff, position-controlled arm during homing achieves nothing and pollutes the log.
   // Driven by hand they act continuously, which is what you want while tuning.
-  const bool acting = !autoEpisodes_ || phase_ == Phase::Recording;
-  const double clock = autoEpisodes_ ? episodeTime_ : t_;
+  const bool perEpisode = autoEpisodes_ || followRecording_;
+  const bool acting = !perEpisode || phase_ == Phase::Recording;
+  const double clock = perEpisode ? episodeTime_ : t_;
 
   for(auto & p : partners_)
   {
@@ -876,6 +878,14 @@ void SimHumanPartner::before(mc_control::MCGlobalController & controller)
 
 void SimHumanPartner::updateEpisode(mc_control::MCGlobalController & controller)
 {
+  if(followRecording_ && !autoEpisodes_)
+  {
+    if(auto * c = dynamic_cast<CollabPegInHoleController *>(&controller.controller()))
+    {
+      followEpisode(*c, measuredRobot(controller.controller()));
+    }
+    return;
+  }
   if(!autoEpisodes_)
   {
     return;
@@ -892,16 +902,17 @@ void SimHumanPartner::updateEpisode(mc_control::MCGlobalController & controller)
   }
 
   auto & ctl = controller.controller();
-  const auto & robot = ctl.robot(robot_);
+  const auto & robot = measuredRobot(ctl);
   phaseTime_ += dt_;
 
   // "Compliant" is a *request*: requestState only records it, the FSM transitions on a later
-  // tick, and Compliant::start() is what finally assigns ControlMode. So the control mode --
-  // not the request -- is what says whether the arm is actually torque controlled.
+  // tick, and Compliant::start() is what finally assigns ControlMode. So the
+  // controller's own flag -- not the request, and not the control mode, which is "Position" in a
+  // position-controlled Compliant too -- says whether the arm is compliant.
   const auto controlMode = ctl.datastore().has("ControlMode")
                                ? ctl.datastore().get<std::string>("ControlMode")
                                : std::string("Position");
-  const bool compliant = controlMode == "Torque";
+  const bool compliant = collab->compliantStatesActive();
 
   auto enter = [this](Phase phase)
   {
@@ -1186,7 +1197,38 @@ Eigen::Vector3d SimHumanPartner::searchOffset(Partner & p, double resistance)
   return p.searchOffset;
 }
 
-void SimHumanPartner::startRecording(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot)
+void SimHumanPartner::followEpisode(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot)
+{
+  if(!collab.recording())
+  {
+    phase_ = Phase::Idle;
+    return;
+  }
+  if(phase_ != Phase::Recording)
+  {
+    // Mid-approach states (Align, the lift) never record, so this is Compliant, or Initial about
+    // to be left for it: reset the plan now and let the clock start once the arm can be moved.
+    if(!collab.compliantStatesActive())
+    {
+      return;
+    }
+    startRecording(collab, robot, false);
+    mc_rtc::log::info("[SimHumanPartner] the operator started an episode: partners take hold");
+    return;
+  }
+  episodeTime_ += dt_;
+  double lateral = 0.0;
+  const double depth = insertionDepth(robot, lateral);
+  if(lateral < successRadius_ && depth > successDepth_ && !everInserted_)
+  {
+    everInserted_ = true;
+    ++episodesCompleted_;
+    mc_rtc::log::success("[SimHumanPartner] seated after {:.1f} s ({:.1f} mm deep): press Success (stop)",
+                         episodeTime_, depth * 1e3);
+  }
+}
+
+void SimHumanPartner::startRecording(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot, bool drive)
 {
   // Burned before this cell's first episode, not per episode: see `resumeAfter_`. The draws
   // are consumed for their side effect on the RNG, so that the episode about to run gets the
@@ -1237,7 +1279,7 @@ void SimHumanPartner::startRecording(CollabPegInHoleController & collab, const m
   pieceStuck_ = false;
   stuckWindow_.clear();
   stuckWindowSum_.setZero();
-  collab.startEpisode();
+  if(drive) { collab.startEpisode(); }
   episodeTime_ = 0.0;
   seatedDepth_ = 0.0;
   seatedLateral_ = 0.0;
@@ -1369,6 +1411,17 @@ mc_control::GlobalPlugin::GlobalPluginConfiguration SimHumanPartner::configurati
   out.should_run_after = false;
   out.should_always_run = false;
   return out;
+}
+
+const mc_rbdyn::Robot & SimHumanPartner::measuredRobot(const mc_control::MCController & ctl) const
+{
+  const auto * collab = dynamic_cast<const CollabPegInHoleController *>(&ctl);
+  if(collab != nullptr && collab->compliantStatesActive()
+     && collab->datastore().get<std::string>("ControlMode") == "Position")
+  {
+    return ctl.realRobot(robot_);
+  }
+  return ctl.robot(robot_);
 }
 
 } // namespace collab

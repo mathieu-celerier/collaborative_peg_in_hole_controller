@@ -488,7 +488,9 @@ private:
   /** Drive the controller's own episode markers, for unattended batch generation. */
   void updateEpisode(mc_control::MCGlobalController & controller);
   /** Rebase every partner's reach and open an episode. */
-  void startRecording(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot);
+  void startRecording(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot, bool drive = true);
+  /** followRecording_'s episode logic: no FSM requests, no start/mark/stop. */
+  void followEpisode(CollabPegInHoleController & collab, const mc_rbdyn::Robot & robot);
   /** Whether the piece itself has stopped moving. One piece, so one verdict for both people.
    *
    * Seeded from the pose passed in rather than from a member, because the member a previous
@@ -541,6 +543,9 @@ private:
    * landing a few millimetres off where the tool actually is. */
   Eigen::Vector3d registrationOffset_ = Eigen::Vector3d::Zero();
   std::string robot_;
+  /** The robot the partners touch: in a position-controlled Compliant robot() is the commanded
+   * state, and hands act on the real one. Elsewhere robot(), as ever. */
+  const mc_rbdyn::Robot & measuredRobot(const mc_control::MCController & ctl) const;
   bool enabled_ = true;
   bool warnedMissingCallback_ = false;
 
@@ -569,6 +574,9 @@ private:
 
   // Episode driving.
   bool autoEpisodes_ = false;
+  /** The operator drives (Episode tab, as on the arm) and the partners act only while the
+   * controller records: the plan starts at Start episode and ends at Success/Failure. */
+  bool followRecording_ = false;
   bool compliantEpisodes_ = true; // drive the FSM, rather than recording in whatever state
   double settleTime_ = 1.0;       // s, after reaching Compliant
   double homeTime_ = 3.0;         // s, after asking for Initial
