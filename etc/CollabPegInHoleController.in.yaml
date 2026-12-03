@@ -245,6 +245,14 @@ kinova_bota_peg_plate: &peg_plate_block
     max_force: 15.0 # N
     max_error: 0.03 # m
     targets:
+      # The real fixture on 2026-12-02 with the camera-mounted model (KinovaBotaPegPlateCamera),
+      # which rnocam1202 / rcam1202 were trained on: medians at the lowest point of the 50 clean
+      # episodes (dataset-real-1202/clean; p10-p90 spread 1.5 / 2.3 / 6.1 mm). x, y and orientation
+      # match 2026-11-04 within 1 mm; z is +37 mm because the pegs moved to a different table
+      # (Mathieu, 2026-12-03). Both robot models share the tool frame. First = default.
+      - name: "real 2026-12-02 (current table)"
+        position: [0.6957, -0.0134, 0.1926]
+        orientation: [-0.4977, 0.5059, 0.5012, 0.4968]
       # The real fixture as recorded on 2026-11-04 (logs/real/2026-11-04-session), which
       # flead_real1104_100hz was fine-tuned on: medians at the lowest point of the 10 well-seated
       # episodes (solo as A 6-10, duo 1-5; spread 5 mm in x/y, 3.8 mm in z). Solo-as-B episodes
