@@ -191,6 +191,8 @@ CUE_ENTRIES = {
     "for_b": "collab_cue_for_b",
     "switched": "collab_cue_switched",
     "nearest_seat": "collab_cue_nearest_seat",
+    # Seats in use (the operator's choice): 0 straight, 1 turned, 2 both.
+    "orientations": "collab_cue_orientations",
     "seq": "collab_cue_seq",
 }
 

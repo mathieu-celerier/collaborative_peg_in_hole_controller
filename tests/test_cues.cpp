@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <vector>
 
 #define CHECK(cond)                                                     \
   do                                                                    \
@@ -94,8 +95,9 @@ int main()
       {
         CHECK(!(s[i].condition == s[i - 1].condition && s[i].condition == s[i - 2].condition));
       }
-      CHECK(s[i].target >= 0 && s[i].target < 3);
-      CHECK(s[i].other >= 0 && s[i].other < 3 && s[i].other != s[i].target);
+      const auto r = cues.resolve(s[i]);
+      CHECK(r.target >= 0 && r.target < 3);
+      CHECK(r.other >= 0 && r.other < 3 && r.other != r.target);
     }
     CHECK(count[C::Control] == 10 && count[C::GoalA] == 10 && count[C::GoalB] == 10 && count[C::SwitchB] == 10);
     // The same seed gives the same session.
@@ -103,7 +105,7 @@ int main()
     again.load(config(port, ""));
     for(size_t i = 0; i < s.size(); ++i)
     {
-      CHECK(again.schedule()[i].condition == s[i].condition && again.schedule()[i].target == s[i].target);
+      CHECK(again.schedule()[i].condition == s[i].condition && again.resolve(again.schedule()[i]).target == cues.resolve(s[i]).target);
     }
   }
 
@@ -118,7 +120,7 @@ int main()
 
     // G-A
     cues.startEpisode(1, seat0 + Eigen::Vector3d(0.0, -0.2, 0.1), seat0);
-    const int tA = cues.schedule()[0].target;
+    const int tA = cues.resolve(cues.schedule()[0]).target;
     CHECK(cues.forA() == tA && cues.forB() == CueProtocol::ShowUnknown);
     std::string msg = receiveLast(rx);
     CHECK(msg.find("\"event\":\"start\"") != std::string::npos);
@@ -137,11 +139,11 @@ int main()
 
     // G-B
     cues.startEpisode(3, seat0, seat0);
-    CHECK(cues.forA() == CueProtocol::ShowUnknown && cues.forB() == cues.schedule()[1].target);
+    CHECK(cues.forA() == CueProtocol::ShowUnknown && cues.forB() == cues.resolve(cues.schedule()[1]).target);
     cues.stopEpisode();
 
     // S-B: start 200 mm from the target, switch at 40 % of the way, not before 1 s.
-    const auto sb = cues.schedule()[2];
+    const auto sb = cues.resolve(cues.schedule()[2]);
     const Eigen::Vector3d target = seat0 + cues.seatOffsets()[static_cast<size_t>(sb.target)];
     const Eigen::Vector3d start = target + Eigen::Vector3d(0.0, -0.2, 0.1);
     cues.startEpisode(4, start, seat0);
@@ -164,7 +166,7 @@ int main()
 
     // X: each sees a different seat.
     cues.startEpisode(5, seat0, seat0);
-    CHECK(cues.forA() == cues.schedule()[3].target && cues.forB() == cues.schedule()[3].other);
+    CHECK(cues.forA() == cues.resolve(cues.schedule()[3]).target && cues.forB() == cues.resolve(cues.schedule()[3]).other);
     CHECK(cues.forA() != cues.forB());
     cues.stopEpisode();
 
@@ -198,22 +200,58 @@ int main()
   {
     const std::string grid = "enabled: true\nhost: 127.0.0.1\nport: " + std::to_string(port)
                              + "\nseed: 3\npeg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0, reference_row: 2";
+    using O = CueProtocol::Orientations;
     CueProtocol straight;
     straight.load(mc_rtc::Configuration::fromYAMLData(grid + "}\n"));
     CHECK(straight.enabled());
-    CHECK(straight.seatOffsets().size() == 3);
+    // The grid always has all 7 seats; the default uses the straight ones only.
+    CHECK(straight.seatOffsets().size() == 7);
+    CHECK(straight.orientations() == O::Straight);
+    CHECK((straight.allowedSeats() == std::vector<int>{0, 1, 2}));
     // Rows run along +x; the reference row (2) is the collection seat.
     CHECK(straight.seatOffsets()[0].isApprox(Eigen::Vector3d(-0.05, 0.0, 0.0)));
     CHECK(straight.seatOffsets()[1].norm() < 1e-12);
     CHECK(straight.seatOffsets()[2].isApprox(Eigen::Vector3d(0.05, 0.0, 0.0)));
-    for(double y : straight.seatYaws())
+    for(const auto & t : straight.schedule())
     {
-      CHECK(y == 0.0);
+      const auto r = straight.resolve(t);
+      CHECK(r.target >= 0 && r.target < 3 && r.other >= 0 && r.other < 3 && r.other != r.target);
     }
+    // Switched to turned between trials: same order, every target now turned.
+    std::vector<C> order;
+    for(const auto & t : straight.schedule())
+    {
+      order.push_back(t.condition);
+    }
+    CHECK(straight.orientations(O::Turned));
+    CHECK((straight.allowedSeats() == std::vector<int>{3, 4, 5, 6}));
+    for(size_t i = 0; i < straight.schedule().size(); ++i)
+    {
+      const auto r = straight.resolve(straight.schedule()[i]);
+      CHECK(straight.schedule()[i].condition == order[i]);
+      CHECK(r.target >= 3 && r.other >= 3 && r.other != r.target);
+    }
+    // Both: all 7 reachable over a long schedule; refused during a trial.
+    CHECK(straight.orientations(O::Both));
+    CHECK(straight.allowedSeats().size() == 7);
+    straight.startEpisode(1, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+    CHECK(!straight.orientations(O::Straight));
+    CHECK(straight.orientations() == O::Both);
+    straight.stopEpisode();
+    CHECK(straight.orientations(O::Straight));
+
+    // From the config.
+    CueProtocol fromConfig;
+    fromConfig.load(mc_rtc::Configuration::fromYAMLData(grid + "}\norientations: turned\n"));
+    CHECK(fromConfig.enabled() && fromConfig.orientations() == O::Turned);
+    CueProtocol badName;
+    badName.load(mc_rtc::Configuration::fromYAMLData(grid + "}\norientations: sideways\n"));
+    CHECK(!badName.enabled());
 
     CueProtocol turned;
     turned.load(mc_rtc::Configuration::fromYAMLData(grid + ", turned: true}\n"));
     CHECK(turned.seatOffsets().size() == 7);
+    CHECK(turned.orientations() == O::Both);
     // Column 1 (y -0.025), rows 1-2: halfway between rows 1 and 2, i.e. x -0.025.
     CHECK(turned.seatOffsets()[3].isApprox(Eigen::Vector3d(-0.025, -0.025, 0.0)));
     CHECK(turned.seatOffsets()[6].isApprox(Eigen::Vector3d(0.025, 0.025, 0.0)));

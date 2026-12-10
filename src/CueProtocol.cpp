@@ -2,6 +2,7 @@
 
 #include <mc_rtc/gui/Button.h>
 #include <mc_rtc/gui/Checkbox.h>
+#include <mc_rtc/gui/ComboInput.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/logging.h>
 
@@ -95,6 +96,30 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
     seatYaws_ = {0.0};
     return;
   }
+  if(config.has("orientations"))
+  {
+    const std::string o = config("orientations");
+    if(o == "straight")
+    {
+      orientations_ = Orientations::Straight;
+    }
+    else if(o == "turned")
+    {
+      orientations_ = Orientations::Turned;
+    }
+    else if(o == "both")
+    {
+      orientations_ = Orientations::Both;
+    }
+    else
+    {
+      mc_rtc::log::error("[CueProtocol] collection.cues.orientations is straight, turned or both, got '{}': cues "
+                         "disabled.",
+                         o);
+      enabled_ = false;
+      return;
+    }
+  }
   blocks_.clear();
   if(config.has("blocks"))
   {
@@ -137,10 +162,12 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
       needsTwo = needsTwo || c != Condition::Control;
     }
   }
-  if(needsTwo && seatOffsets_.size() < 2 && enabled_)
+  needsTwo_ = needsTwo;
+  if(needsTwo && allowedSeats().size() < 2 && enabled_)
   {
-    mc_rtc::log::error("[CueProtocol] The cue conditions need at least two seats (collection.cues.seat_offsets): "
-                       "cues disabled.");
+    mc_rtc::log::error("[CueProtocol] The cue conditions need at least two seats, and orientations '{}' allows {}: "
+                       "cues disabled.",
+                       name(orientations_), allowedSeats().size());
     enabled_ = false;
   }
   if(seed_ < 0)
@@ -150,11 +177,12 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
   buildSchedule();
   if(enabled_)
   {
-    mc_rtc::log::info("[CueProtocol] Cues ON: {} seats, {} trials, seed {}, display at {}:{}", seatOffsets_.size(),
-                      schedule_.size(), seed_, host_, port_);
+    mc_rtc::log::info("[CueProtocol] Cues ON: {} seats ({} in use: {}), {} trials, seed {}, display at {}:{}",
+                      seatOffsets_.size(), allowedSeats().size(), name(orientations_), schedule_.size(), seed_, host_,
+                      port_);
     for(size_t i = 0; i < schedule_.size(); ++i)
     {
-      mc_rtc::log::info("[CueProtocol]   trial {:2d}: {}", i + 1, describe(schedule_[i]));
+      mc_rtc::log::info("[CueProtocol]   trial {:2d}: {}", i + 1, describe(resolve(schedule_[i])));
     }
   }
 }
@@ -166,7 +194,7 @@ bool CueProtocol::loadSeats(const mc_rtc::Configuration & config)
     auto g = config("peg_grid");
     double pitch = 0.0, dirDeg = 0.0;
     int rows = 3, ref = 1;
-    bool turned = false;
+    bool turned = false; // the earlier key: true means orientations "both"
     g("pitch", pitch);
     g("rows", rows);
     g("row_direction_deg", dirDeg);
@@ -191,6 +219,9 @@ bool CueProtocol::loadSeats(const mc_rtc::Configuration & config)
       seatYaws_.push_back(0.0);
     }
     if(turned)
+    {
+      orientations_ = Orientations::Both;
+    }
     {
       for(int j = 0; j < 2; ++j)
       {
@@ -262,8 +293,6 @@ void CueProtocol::buildSchedule()
 {
   schedule_.clear();
   std::mt19937 rng(static_cast<std::mt19937::result_type>(seed_));
-  const int nSeats = static_cast<int>(seatOffsets_.size());
-  std::uniform_int_distribution<int> seat(0, nSeats - 1);
   std::uniform_real_distribution<double> u01(0.0, 1.0);
   for(const auto & b : blocks_)
   {
@@ -295,13 +324,86 @@ void CueProtocol::buildSchedule()
       t.condition = c;
       // Every draw is made for every trial, used or not, so that one trial's condition never
       // shifts another's draws.
-      t.target = seat(rng);
-      int other = nSeats > 1 ? std::uniform_int_distribution<int>(0, nSeats - 2)(rng) : 0;
-      t.other = nSeats > 1 ? (other >= t.target ? other + 1 : other) : 0;
+      t.uTarget = u01(rng);
+      t.uOther = u01(rng);
       t.switchProgress = switchProgressMin_ + (switchProgressMax_ - switchProgressMin_) * u01(rng);
       schedule_.push_back(t);
     }
   }
+}
+
+const char * CueProtocol::name(Orientations o)
+{
+  switch(o)
+  {
+    case Orientations::Straight:
+      return "straight";
+    case Orientations::Turned:
+      return "turned";
+    case Orientations::Both:
+      return "both";
+  }
+  return "?";
+}
+
+std::vector<int> CueProtocol::allowedSeats(Orientations o) const
+{
+  std::vector<int> out;
+  for(size_t i = 0; i < seatYaws_.size(); ++i)
+  {
+    const bool turned = seatYaws_[i] != 0.0;
+    if(o == Orientations::Both || (o == Orientations::Turned) == turned)
+    {
+      out.push_back(static_cast<int>(i));
+    }
+  }
+  return out;
+}
+
+CueProtocol::Trial CueProtocol::resolve(const Trial & t) const
+{
+  Trial r = t;
+  const auto seats = allowedSeats();
+  const int n = static_cast<int>(seats.size());
+  if(n == 0)
+  {
+    r.target = r.other = 0;
+    return r;
+  }
+  const int i = std::min(static_cast<int>(t.uTarget * n), n - 1);
+  r.target = seats[static_cast<size_t>(i)];
+  if(n < 2)
+  {
+    r.other = r.target;
+    return r;
+  }
+  int j = std::min(static_cast<int>(t.uOther * (n - 1)), n - 2);
+  j = j >= i ? j + 1 : j;
+  r.other = seats[static_cast<size_t>(j)];
+  return r;
+}
+
+bool CueProtocol::orientations(Orientations o)
+{
+  if(o == orientations_)
+  {
+    return true;
+  }
+  if(inEpisode_)
+  {
+    mc_rtc::log::warning("[CueProtocol] Not during a trial: change the seat orientations after its Success or Failure.");
+    return false;
+  }
+  if(needsTwo_ && allowedSeats(o).size() < 2)
+  {
+    mc_rtc::log::error("[CueProtocol] Orientations '{}' allow {} seat(s); the cue conditions need two.", name(o),
+                       allowedSeats(o).size());
+    return false;
+  }
+  orientations_ = o;
+  mc_rtc::log::info("[CueProtocol] Seats in use from the next trial: {} ({} seats){}", name(o), allowedSeats().size(),
+                    o == Orientations::Straight ? "" : " - the turned seats need the plate's yaw free");
+  return true;
 }
 
 std::string CueProtocol::describe(const Trial & t) const
@@ -330,9 +432,9 @@ void CueProtocol::enabled(bool e)
     mc_rtc::log::error("[CueProtocol] No collection.cues block in the configuration: nothing to enable.");
     return;
   }
-  if(e && seatOffsets_.size() < 2)
+  if(e && needsTwo_ && allowedSeats().size() < 2)
   {
-    mc_rtc::log::error("[CueProtocol] Need at least two seats (collection.cues.seat_offsets) to enable the cues.");
+    mc_rtc::log::error("[CueProtocol] Need at least two seats in use to enable the cues (seats, or orientations).");
     return;
   }
   enabled_ = e;
@@ -373,7 +475,7 @@ void CueProtocol::startEpisode(int episodeId, const Eigen::Vector3d & tool, cons
   }
   beyondSchedule_ = false;
   inEpisode_ = true;
-  trial_ = schedule_[static_cast<size_t>(trialIndex_)];
+  trial_ = resolve(schedule_[static_cast<size_t>(trialIndex_)]);
   const Eigen::Vector3d target = seat0 + seatOffsets_[static_cast<size_t>(trial_.target)];
   startDistance_ = (tool - target).head<2>().norm();
   switch(trial_.condition)
@@ -552,7 +654,7 @@ std::string CueProtocol::episodeLabel() const
       return "schedule finished";
     }
     return fmt::format("next: trial {}/{}, {}{}", next + 1, schedule_.size(),
-                       describe(schedule_[static_cast<size_t>(next)]), redo_ ? " (redo)" : "");
+                       describe(resolve(schedule_[static_cast<size_t>(next)])), redo_ ? " (redo)" : "");
   }
   return fmt::format("trial {}/{}: {}{}", trialIndex_ + 1, schedule_.size(), describe(trial_),
                      switched_ ? " - switched" : "");
@@ -563,6 +665,25 @@ void CueProtocol::addGui(mc_rtc::gui::StateBuilder & gui, const std::vector<std:
   gui.addElement(category,
                  mc_rtc::gui::Checkbox(
                      "Cues on", [this]() { return enabled_; }, [this]() { enabled(!enabled_); }),
+                 mc_rtc::gui::ComboInput(
+                     "Seat orientations", std::vector<std::string>{"straight", "turned", "both"},
+                     [this]() { return std::string(name(orientations_)); },
+                     [this](const std::string & o)
+                     {
+                       orientations(o == "turned" ? Orientations::Turned
+                                    : o == "both" ? Orientations::Both
+                                                  : Orientations::Straight);
+                     }),
+                 mc_rtc::gui::Label("Seats in use",
+                                    [this]()
+                                    {
+                                      std::string out;
+                                      for(int i : allowedSeats())
+                                      {
+                                        out += (out.empty() ? "" : ", ") + std::to_string(i + 1);
+                                      }
+                                      return out.empty() ? std::string("none") : out;
+                                    }),
                  mc_rtc::gui::Label("Trial", [this]() { return episodeLabel(); }),
                  mc_rtc::gui::Label("A's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : show(forA_); }),
                  mc_rtc::gui::Label("B's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : show(forB_); }),
@@ -596,6 +717,8 @@ void CueProtocol::addLogEntries(mc_rtc::Logger & logger)
                        }
                        return p;
                      });
+  // Seats in use: 0 straight, 1 turned, 2 both.
+  logger.addLogEntry("collab_cue_orientations", this, [this]() { return static_cast<int>(orientations_); });
   logger.addLogEntry("collab_cue_for_a", this, [this]() { return forA_; });
   logger.addLogEntry("collab_cue_for_b", this, [this]() { return forB_; });
   logger.addLogEntry("collab_cue_switched", this, [this]() { return switched_; });

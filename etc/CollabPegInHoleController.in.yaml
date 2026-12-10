@@ -328,10 +328,13 @@ kinova_bota_peg_plate: &peg_plate_block
       seat_offsets:
         - [0.0, 0.0, 0.0]
       # Or, instead of seat_offsets: a grid of `rows` rows of two pegs at a square `pitch`.
-      # Seats 1..rows: one per row, heading 0 ("Set seat here" on `reference_row`). With
-      # `turned`, then one per pair of neighbouring rows in each column, heading 90 deg (the
-      # plate's yaw must be free for those). row_direction_deg: world direction from row 1 to row 2.
-      # peg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0.0, reference_row: 1, turned: false}
+      # Seats 1..rows: one per row, heading 0 ("Set seat here" on `reference_row`); then one per
+      # pair of neighbouring rows in each column, heading 90 deg. row_direction_deg: world
+      # direction from row 1 to row 2.
+      # peg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0.0, reference_row: 1}
+      # Which seats the trials use: straight (heading 0), turned, or both. Also on the Cues tab,
+      # between trials. Turned seats need the plate's yaw free.
+      orientations: straight
       # The pilot: a control block, then G-A / G-B / S-B interleaved. Conditions: C0 (both see
       # the target), G-A (only A), G-B (only B), S-B (only B, and it moves to another seat once
       # the plate has covered `switch_progress` of the way), X (A and B see different seats).

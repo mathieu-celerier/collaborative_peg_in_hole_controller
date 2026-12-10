@@ -30,10 +30,14 @@
  * A seat is a position (an offset from the collection seat, world frame) and a heading: the
  * plate's turn about the vertical from the reference seat's, 0 or 90 deg on the peg grid. The
  * plate carries one pair of holes, so a seat is "these two pegs". `peg_grid` generates the
- * seats of a grid of `rows` rows of two pegs at a square `pitch`: one seat per row at 0 deg and,
- * with `turned`, one per pair of neighbouring rows in each column at 90 deg (3 + 4 on the
- * 3 x 2 fixture). The turned seats need the plate's yaw free; the heading is only told and
- * logged here, the controller does not check it.
+ * seats of a grid of `rows` rows of two pegs at a square `pitch`: one seat per row at 0 deg, then
+ * one per pair of neighbouring rows in each column at 90 deg (3 + 4 on the 3 x 2 fixture).
+ *
+ * Which seats the trials may use is an operator's choice, `orientations` (config, or the Cues
+ * tab between trials): straight (heading 0) only, turned only, or both. The turned seats need
+ * the plate's yaw free; the heading is only told and logged here, the controller does not
+ * check it. Each trial carries two uniform draws, mapped onto the allowed seats when it starts,
+ * so changing the choice mid-session keeps the trial order and the seed's draws.
  *
  * Conditions (the integer is what collab_cue_condition logs):
  *  - 0 "C0":  both see the target (the 12-02 protocol: control).
@@ -58,12 +62,20 @@ public:
   static constexpr int ShowIdle = -2;
   static constexpr int ShowUnknown = -1;
 
+  enum class Orientations : int
+  {
+    Straight = 0,
+    Turned = 1,
+    Both = 2
+  };
+
   struct Trial
   {
     Condition condition = Condition::Control;
-    int target = 0; // seat index
-    int other = 0; // S-B: the seat B's target switches to; X: the seat B is shown
+    int target = 0; // seat index, resolved from uTarget over the allowed seats
+    int other = 0; // S-B: the seat B's target switches to; X: the seat B is shown (from uOther)
     double switchProgress = 0.5; // S-B: fraction of the start->target horizontal distance
+    double uTarget = 0.0, uOther = 0.0; // the seed's draws, in [0, 1)
   };
 
   CueProtocol();
@@ -86,6 +98,17 @@ public:
   /** Every tick: fires the S-B switch while recording, tracks the nearest seat, sends the
    * heartbeat. `age` is the time since the episode started. */
   void tick(bool recording, const Eigen::Vector3d & tool, const Eigen::Vector3d & seat0, double dt, double age);
+
+  /** Which seats the trials may use. Refused during an episode, or if fewer than two seats
+   * would be allowed while the schedule has cue conditions. Returns whether it was applied. */
+  bool orientations(Orientations o);
+  Orientations orientations() const { return orientations_; }
+  static const char * name(Orientations o);
+  /** The seats `orientations` allows, in index order. */
+  std::vector<int> allowedSeats() const { return allowedSeats(orientations_); }
+  std::vector<int> allowedSeats(Orientations o) const;
+  /** A trial with its target and other seat mapped onto the allowed seats. */
+  Trial resolve(const Trial & t) const;
 
   /** The next startEpisode() runs the last trial again (a mis-click, an aborted episode). */
   void redoLastTrial();
@@ -133,6 +156,8 @@ private:
   double holeSpacing_ = 0.0;
   double holeAxisDeg_ = 0.0;
   bool loadSeats(const mc_rtc::Configuration & config);
+  Orientations orientations_ = Orientations::Straight;
+  bool needsTwo_ = false; // the schedule has conditions that need two seats
   struct Block
   {
     std::vector<Condition> conditions;
