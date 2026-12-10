@@ -312,6 +312,28 @@ kinova_bota_peg_plate: &peg_plate_block
       trigger_radius: 0.10 # m beside the seat
       min_age: 1.0 # s into the episode
       seed: -1 # < 0: random, logged
+    # Asymmetric cues (src/CueProtocol.h, display: scripts/cue_display.py). Each person reads a
+    # screen behind their partner telling them which seat to go to: both, one, or each a different
+    # one. Off by default; the Collab > Cues tab turns it on. The trial order, every target and
+    # every switch point are drawn at load from `seed` and printed in the log.
+    cues:
+      enabled: false
+      host: 127.0.0.1 # where cue_display.py listens
+      port: 5700
+      # Seat positions as offsets from the collection seat ("Set seat here" = seat 1), world
+      # frame, m. The cue conditions need at least two; measure them on the fixture.
+      seat_offsets:
+        - [0.0, 0.0, 0.0]
+      # The pilot: a control block, then G-A / G-B / S-B interleaved. Conditions: C0 (both see
+      # the target), G-A (only A), G-B (only B), S-B (only B, and it moves to another seat once
+      # the plate has covered `switch_progress` of the way), X (A and B see different seats).
+      blocks:
+        - {conditions: [C0], repeats: 10}
+        - {conditions: [G-A, G-B, S-B], repeats: 10}
+      max_run: 2 # no condition more than twice in a row
+      switch_progress: [0.3, 0.6] # fraction of the start-to-target horizontal distance
+      switch_min_age: 1.0 # s into the episode
+      seed: -1 # < 0: random, logged
   deinsert:
     on_success: false
     height: 0.08 # m

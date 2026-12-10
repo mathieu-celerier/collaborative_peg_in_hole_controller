@@ -1,0 +1,538 @@
+#include "CueProtocol.h"
+
+#include <mc_rtc/gui/Button.h>
+#include <mc_rtc/gui/Checkbox.h>
+#include <mc_rtc/gui/Label.h>
+#include <mc_rtc/logging.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+
+namespace
+{
+
+double wallTime()
+{
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string showName(int s)
+{
+  if(s == CueProtocol::ShowIdle)
+  {
+    return "nothing";
+  }
+  if(s == CueProtocol::ShowUnknown)
+  {
+    return "?";
+  }
+  return "seat " + std::to_string(s + 1);
+}
+
+} // namespace
+
+CueProtocol::CueProtocol() = default;
+
+CueProtocol::~CueProtocol()
+{
+  if(socket_ >= 0)
+  {
+    ::close(socket_);
+  }
+}
+
+const char * CueProtocol::name(Condition c)
+{
+  switch(c)
+  {
+    case Condition::Control:
+      return "C0";
+    case Condition::GoalA:
+      return "G-A";
+    case Condition::GoalB:
+      return "G-B";
+    case Condition::SwitchB:
+      return "S-B";
+    case Condition::Conflict:
+      return "X";
+  }
+  return "?";
+}
+
+bool CueProtocol::parse(const std::string & s, Condition & c)
+{
+  for(auto cand : {Condition::Control, Condition::GoalA, Condition::GoalB, Condition::SwitchB, Condition::Conflict})
+  {
+    if(s == name(cand))
+    {
+      c = cand;
+      return true;
+    }
+  }
+  return false;
+}
+
+void CueProtocol::load(const mc_rtc::Configuration & config)
+{
+  loaded_ = true;
+  config("enabled", enabled_);
+  config("host", host_);
+  config("port", port_);
+  config("seed", seed_);
+  config("max_run", maxRun_);
+  config("switch_min_age", switchMinAge_);
+  config("switch_min_distance", switchMinDistance_);
+  config("nearest_seat_radius", nearestSeatRadius_);
+  if(config.has("switch_progress"))
+  {
+    std::vector<double> range = config("switch_progress");
+    if(range.size() == 2)
+    {
+      switchProgressMin_ = std::clamp(range[0], 0.05, 0.95);
+      switchProgressMax_ = std::clamp(range[1], switchProgressMin_, 0.95);
+    }
+  }
+  if(config.has("seat_offsets"))
+  {
+    seatOffsets_.clear();
+    auto arr = config("seat_offsets");
+    for(size_t i = 0; i < arr.size(); ++i)
+    {
+      Eigen::Vector3d v = arr[i];
+      seatOffsets_.push_back(v);
+    }
+    if(seatOffsets_.empty())
+    {
+      seatOffsets_.push_back(Eigen::Vector3d::Zero());
+    }
+  }
+  blocks_.clear();
+  if(config.has("blocks"))
+  {
+    auto arr = config("blocks");
+    for(size_t i = 0; i < arr.size(); ++i)
+    {
+      Block b;
+      std::vector<std::string> names = arr[i]("conditions");
+      for(const auto & n : names)
+      {
+        Condition c;
+        if(!parse(n, c))
+        {
+          mc_rtc::log::error("[CueProtocol] Unknown condition '{}' in collection.cues.blocks[{}] (known: C0, G-A, "
+                             "G-B, S-B, X): cues disabled.",
+                             n, i);
+          enabled_ = false;
+          blocks_.clear();
+          return;
+        }
+        b.conditions.push_back(c);
+      }
+      arr[i]("repeats", b.repeats);
+      b.repeats = std::max(b.repeats, 0);
+      blocks_.push_back(b);
+    }
+  }
+  else
+  {
+    // The pilot: a control block first, so the cues cannot colour it, then the cue conditions
+    // interleaved.
+    blocks_.push_back({{Condition::Control}, 10});
+    blocks_.push_back({{Condition::GoalA, Condition::GoalB, Condition::SwitchB}, 10});
+  }
+  bool needsTwo = false;
+  for(const auto & b : blocks_)
+  {
+    for(auto c : b.conditions)
+    {
+      needsTwo = needsTwo || c != Condition::Control;
+    }
+  }
+  if(needsTwo && seatOffsets_.size() < 2 && enabled_)
+  {
+    mc_rtc::log::error("[CueProtocol] The cue conditions need at least two seats (collection.cues.seat_offsets): "
+                       "cues disabled.");
+    enabled_ = false;
+  }
+  if(seed_ < 0)
+  {
+    seed_ = static_cast<int>(std::random_device{}() & 0x7fffffff);
+  }
+  buildSchedule();
+  if(enabled_)
+  {
+    mc_rtc::log::info("[CueProtocol] Cues ON: {} seats, {} trials, seed {}, display at {}:{}", seatOffsets_.size(),
+                      schedule_.size(), seed_, host_, port_);
+    for(size_t i = 0; i < schedule_.size(); ++i)
+    {
+      mc_rtc::log::info("[CueProtocol]   trial {:2d}: {}", i + 1, describe(schedule_[i]));
+    }
+  }
+}
+
+void CueProtocol::buildSchedule()
+{
+  schedule_.clear();
+  std::mt19937 rng(static_cast<std::mt19937::result_type>(seed_));
+  const int nSeats = static_cast<int>(seatOffsets_.size());
+  std::uniform_int_distribution<int> seat(0, nSeats - 1);
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  for(const auto & b : blocks_)
+  {
+    std::vector<Condition> order;
+    for(int r = 0; r < b.repeats; ++r)
+    {
+      order.insert(order.end(), b.conditions.begin(), b.conditions.end());
+    }
+    // Rejection sampling: small blocks, and the constraint is loose (max_run >= 2 with three
+    // conditions passes about a third of the shuffles). Past the cap, the last shuffle stands.
+    for(int attempt = 0; attempt < 10000; ++attempt)
+    {
+      std::shuffle(order.begin(), order.end(), rng);
+      int run = 1;
+      bool ok = true;
+      for(size_t i = 1; i < order.size() && ok; ++i)
+      {
+        run = order[i] == order[i - 1] ? run + 1 : 1;
+        ok = run <= std::max(maxRun_, 1);
+      }
+      if(ok || b.conditions.size() < 2)
+      {
+        break;
+      }
+    }
+    for(auto c : order)
+    {
+      Trial t;
+      t.condition = c;
+      // Every draw is made for every trial, used or not, so that one trial's condition never
+      // shifts another's draws.
+      t.target = seat(rng);
+      int other = nSeats > 1 ? std::uniform_int_distribution<int>(0, nSeats - 2)(rng) : 0;
+      t.other = nSeats > 1 ? (other >= t.target ? other + 1 : other) : 0;
+      t.switchProgress = switchProgressMin_ + (switchProgressMax_ - switchProgressMin_) * u01(rng);
+      schedule_.push_back(t);
+    }
+  }
+}
+
+std::string CueProtocol::describe(const Trial & t) const
+{
+  switch(t.condition)
+  {
+    case Condition::Control:
+      return fmt::format("C0, seat {} (both see it)", t.target + 1);
+    case Condition::GoalA:
+      return fmt::format("G-A, seat {} (only A sees it)", t.target + 1);
+    case Condition::GoalB:
+      return fmt::format("G-B, seat {} (only B sees it)", t.target + 1);
+    case Condition::SwitchB:
+      return fmt::format("S-B, seat {} then seat {} at {:.0f} % of the way (only B sees it)", t.target + 1,
+                         t.other + 1, 100.0 * t.switchProgress);
+    case Condition::Conflict:
+      return fmt::format("X, A sees seat {}, B sees seat {}", t.target + 1, t.other + 1);
+  }
+  return "?";
+}
+
+void CueProtocol::enabled(bool e)
+{
+  if(e && !loaded_)
+  {
+    mc_rtc::log::error("[CueProtocol] No collection.cues block in the configuration: nothing to enable.");
+    return;
+  }
+  if(e && seatOffsets_.size() < 2)
+  {
+    mc_rtc::log::error("[CueProtocol] Need at least two seats (collection.cues.seat_offsets) to enable the cues.");
+    return;
+  }
+  enabled_ = e;
+  if(!enabled_)
+  {
+    blank();
+  }
+}
+
+void CueProtocol::startEpisode(int episodeId, const Eigen::Vector3d & tool, const Eigen::Vector3d & seat0)
+{
+  episodeId_ = episodeId;
+  testPattern_ = false;
+  switched_ = false;
+  if(!enabled_)
+  {
+    inEpisode_ = false;
+    return;
+  }
+  if(redo_ && trialIndex_ >= 0)
+  {
+    redo_ = false;
+  }
+  else
+  {
+    ++trialIndex_;
+  }
+  if(trialIndex_ >= static_cast<int>(schedule_.size()))
+  {
+    trialIndex_ = static_cast<int>(schedule_.size());
+    beyondSchedule_ = true;
+    inEpisode_ = false;
+    forA_ = forB_ = ShowIdle;
+    mc_rtc::log::warning("[CueProtocol] The schedule is finished ({} trials): episode {} runs without cues.",
+                         schedule_.size(), episodeId);
+    send("stop");
+    return;
+  }
+  beyondSchedule_ = false;
+  inEpisode_ = true;
+  trial_ = schedule_[static_cast<size_t>(trialIndex_)];
+  const Eigen::Vector3d target = seat0 + seatOffsets_[static_cast<size_t>(trial_.target)];
+  startDistance_ = (tool - target).head<2>().norm();
+  switch(trial_.condition)
+  {
+    case Condition::Control:
+      forA_ = forB_ = trial_.target;
+      break;
+    case Condition::GoalA:
+      forA_ = trial_.target;
+      forB_ = ShowUnknown;
+      break;
+    case Condition::GoalB:
+    case Condition::SwitchB:
+      forA_ = ShowUnknown;
+      forB_ = trial_.target;
+      break;
+    case Condition::Conflict:
+      forA_ = trial_.target;
+      forB_ = trial_.other;
+      break;
+  }
+  mc_rtc::log::info("[CueProtocol] Episode {}: trial {}/{}: {}", episodeId, trialIndex_ + 1, schedule_.size(),
+                    describe(trial_));
+  send("start");
+}
+
+void CueProtocol::stopEpisode()
+{
+  const bool was = inEpisode_;
+  inEpisode_ = false;
+  if(was || forA_ != ShowIdle || forB_ != ShowIdle)
+  {
+    forA_ = forB_ = ShowIdle;
+    send("stop");
+  }
+}
+
+void CueProtocol::tick(bool recording, const Eigen::Vector3d & tool, const Eigen::Vector3d & seat0, double dt,
+                       double age)
+{
+  // Nearest seat, every tick (also off-episode, to check the offsets by seating the plate).
+  nearestSeat_ = -1;
+  double best = nearestSeatRadius_;
+  for(size_t i = 0; i < seatOffsets_.size(); ++i)
+  {
+    const double d = (tool - (seat0 + seatOffsets_[i])).head<2>().norm();
+    if(d < best)
+    {
+      best = d;
+      nearestSeat_ = static_cast<int>(i);
+    }
+  }
+  if(!enabled_ && !testPattern_)
+  {
+    return;
+  }
+  if(recording && inEpisode_ && trial_.condition == Condition::SwitchB && !switched_ && age >= switchMinAge_)
+  {
+    const Eigen::Vector3d target = seat0 + seatOffsets_[static_cast<size_t>(trial_.target)];
+    const double d = (tool - target).head<2>().norm();
+    const bool fire = startDistance_ < switchMinDistance_ ? age >= switchMinAge_ + 1.0
+                                                          : 1.0 - d / startDistance_ >= trial_.switchProgress;
+    if(fire)
+    {
+      switched_ = true;
+      forB_ = trial_.other;
+      mc_rtc::log::info("[CueProtocol] Episode {}: B's target switched to seat {} ({:.0f} mm from seat {})",
+                        episodeId_, trial_.other + 1, 1000.0 * d, trial_.target + 1);
+      send("switch");
+    }
+  }
+  heartbeat_ += dt;
+  if(heartbeat_ >= 0.5)
+  {
+    send("heartbeat");
+  }
+}
+
+void CueProtocol::redoLastTrial()
+{
+  if(trialIndex_ < 0)
+  {
+    mc_rtc::log::warning("[CueProtocol] No trial has run yet: nothing to redo.");
+    return;
+  }
+  if(inEpisode_)
+  {
+    mc_rtc::log::warning("[CueProtocol] The trial is still running: press this after its Success or Failure.");
+    return;
+  }
+  redo_ = true;
+  mc_rtc::log::info("[CueProtocol] The next episode runs trial {} again", trialIndex_ + 1);
+}
+
+void CueProtocol::testPattern()
+{
+  if(inEpisode_)
+  {
+    mc_rtc::log::warning("[CueProtocol] Not during an episode.");
+    return;
+  }
+  testPattern_ = true;
+  send("test");
+}
+
+void CueProtocol::blank()
+{
+  testPattern_ = false;
+  if(!inEpisode_)
+  {
+    forA_ = forB_ = ShowIdle;
+  }
+  send("stop");
+}
+
+void CueProtocol::send(const std::string & event)
+{
+  heartbeat_ = 0.0;
+  if(event != "heartbeat")
+  {
+    lastEvent_ = event;
+  }
+  if(socket_ < 0)
+  {
+    socket_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if(socket_ < 0)
+    {
+      sendError_ = std::strerror(errno);
+      return;
+    }
+    // Never block the control loop: a datagram that cannot go out now is dropped, and the
+    // heartbeat repeats the state 0.5 s later.
+    ::fcntl(socket_, F_SETFL, ::fcntl(socket_, F_GETFL, 0) | O_NONBLOCK);
+  }
+  std::string seats;
+  for(size_t i = 0; i < seatOffsets_.size(); ++i)
+  {
+    seats += fmt::format("{}[{:.4f},{:.4f}]", i ? "," : "", seatOffsets_[i].x(), seatOffsets_[i].y());
+  }
+  ++seq_;
+  const std::string msg = fmt::format(
+      "{{\"type\":\"cue\",\"seq\":{},\"wall_time\":{:.6f},\"event\":\"{}\",\"state\":\"{}\",\"episode\":{},"
+      "\"trial\":{},\"n_trials\":{},\"condition\":\"{}\",\"for_a\":{},\"for_b\":{},\"switched\":{},\"seats\":[{}]}}",
+      seq_, wallTime(), event, testPattern_ ? "test" : (inEpisode_ ? "episode" : "idle"), episodeId_,
+      trialIndex_ + 1, schedule_.size(), inEpisode_ ? name(trial_.condition) : "", forA_, forB_,
+      switched_ ? "true" : "false", seats);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port_));
+  if(::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr) != 1)
+  {
+    sendError_ = "bad host " + host_;
+    return;
+  }
+  const auto n = ::sendto(socket_, msg.data(), msg.size(), 0, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+  sendError_ = n < 0 ? std::string(std::strerror(errno)) : std::string();
+}
+
+std::string CueProtocol::episodeLabel() const
+{
+  if(!enabled_)
+  {
+    return "off";
+  }
+  if(beyondSchedule_)
+  {
+    return "schedule finished: no cues";
+  }
+  if(!inEpisode_)
+  {
+    const int next = redo_ ? trialIndex_ : trialIndex_ + 1;
+    if(next >= static_cast<int>(schedule_.size()))
+    {
+      return "schedule finished";
+    }
+    return fmt::format("next: trial {}/{}, {}{}", next + 1, schedule_.size(),
+                       describe(schedule_[static_cast<size_t>(next)]), redo_ ? " (redo)" : "");
+  }
+  return fmt::format("trial {}/{}: {}{}", trialIndex_ + 1, schedule_.size(), describe(trial_),
+                     switched_ ? " - switched" : "");
+}
+
+void CueProtocol::addGui(mc_rtc::gui::StateBuilder & gui, const std::vector<std::string> & category)
+{
+  gui.addElement(category,
+                 mc_rtc::gui::Checkbox(
+                     "Cues on", [this]() { return enabled_; }, [this]() { enabled(!enabled_); }),
+                 mc_rtc::gui::Label("Trial", [this]() { return episodeLabel(); }),
+                 mc_rtc::gui::Label("A's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : showName(forA_); }),
+                 mc_rtc::gui::Label("B's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : showName(forB_); }),
+                 mc_rtc::gui::Label("Plate is over",
+                                    [this]()
+                                    { return nearestSeat_ < 0 ? std::string("no seat") : showName(nearestSeat_); }),
+                 mc_rtc::gui::Button("Redo the last trial next", [this]() { redoLastTrial(); }),
+                 mc_rtc::gui::Button("Show the test pattern", [this]() { testPattern(); }),
+                 mc_rtc::gui::Button("Blank the screens", [this]() { blank(); }),
+                 mc_rtc::gui::Label("Display",
+                                    [this]()
+                                    {
+                                      return fmt::format("{}:{}, {} messages sent{}", host_, port_, seq_,
+                                                         sendError_.empty() ? "" : ", last error: " + sendError_);
+                                    }),
+                 mc_rtc::gui::Label("Seed", [this]() { return std::to_string(seed_); }));
+}
+
+void CueProtocol::addLogEntries(mc_rtc::Logger & logger)
+{
+  logger.addLogEntry("collab_cue_enabled", this, [this]() { return enabled_; });
+  // [condition, target seat, other seat, switch progress, trial (1-based)], all -1 outside a cue episode.
+  logger.addLogEntry("collab_cue_plan", this,
+                     [this]() -> Eigen::VectorXd
+                     {
+                       Eigen::VectorXd p = Eigen::VectorXd::Constant(5, -1.0);
+                       if(inEpisode_)
+                       {
+                         p << static_cast<double>(trial_.condition), trial_.target, trial_.other,
+                             trial_.switchProgress, trialIndex_ + 1;
+                       }
+                       return p;
+                     });
+  logger.addLogEntry("collab_cue_for_a", this, [this]() { return forA_; });
+  logger.addLogEntry("collab_cue_for_b", this, [this]() { return forB_; });
+  logger.addLogEntry("collab_cue_switched", this, [this]() { return switched_; });
+  logger.addLogEntry("collab_cue_nearest_seat", this, [this]() { return nearestSeat_; });
+  logger.addLogEntry("collab_cue_seq", this, [this]() { return seq_; });
+  logger.addLogEntry("collab_cue_seed", this, [this]() { return seed_; });
+  logger.addLogEntry("collab_cue_seat_offsets", this,
+                     [this]() -> Eigen::VectorXd
+                     {
+                       Eigen::VectorXd v(3 * seatOffsets_.size());
+                       for(size_t i = 0; i < seatOffsets_.size(); ++i)
+                       {
+                         v.segment<3>(static_cast<Eigen::Index>(3 * i)) = seatOffsets_[i];
+                       }
+                       return v;
+                     });
+}
+
+void CueProtocol::removeLogEntries(mc_rtc::Logger & logger)
+{
+  logger.removeLogEntries(this);
+}

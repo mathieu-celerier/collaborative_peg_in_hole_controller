@@ -207,6 +207,10 @@ CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm
         collectionSeat_ = cconfig("seat");
         haveCollectionSeat_ = true;
       }
+      if(cconfig.has("cues"))
+      {
+        cues_.load(cconfig("cues"));
+      }
       if(cconfig.has("pulse"))
       {
         auto pconfig = cconfig("pulse");
@@ -856,6 +860,10 @@ bool CollabPegInHoleController::run()
 
   // After the policy, which rewrites refAccel_ every tick: the pulse is added on top of it.
   updateCollectionPulse();
+
+  // Before the tick counter moves, so the age is the one the logger records with this sample.
+  cues_.tick(recording_, measuredToolPose().translation(), collectionSeat_, timeStep,
+             std::max(episodeTick_ + 1, 0) * timeStep);
 
   // After the policy, so the force it just applied -- the value the logger records for this
   // tick -- is what enters slot t of the ring. Unconditional, like the partner context, so the
@@ -2856,6 +2864,8 @@ void CollabPegInHoleController::startEpisode()
     // A near-peg start is already inside the pulse's trigger: one disturbance per episode.
     pulsePlan_ << (planned && !nearPegStart() ? 1.0 : 0.0), peak, duration, offset;
   }
+  // This episode's cue, on the screens from the first recorded sample.
+  cues_.startEpisode(episodeId_, measuredToolPose().translation(), collectionSeat_);
   // run() increments before the logger samples the tick, so -1 here makes the first recorded
   // sample of the episode carry tick 0.
   episodeTick_ = -1;
@@ -2911,6 +2921,7 @@ void CollabPegInHoleController::stopEpisode(bool deinsertOnSuccess)
   {
     pulseActive_ = false; // updateCollectionPulse() clears the force on its next tick
   }
+  cues_.stopEpisode();
   // episodeOutcome_ is deliberately kept: it must stay valid for the samples of this episode and
   // is only cleared by the next startEpisode().
   datastore().assign<bool>("Recording", recording_);
@@ -3156,6 +3167,7 @@ void CollabPegInHoleController::addGui()
                            return fmt::format("{:.1f} N, {:.2f} s, {}", pulsePlan_(1), pulsePlan_(2),
                                               pulseFired_ ? "fired" : "armed");
                          }),
+      mc_rtc::gui::Label("This episode's cue", [this]() { return cues_.episodeLabel(); }),
       mc_rtc::gui::Button("Set seat here (plate seated on the pegs, once per session)",
                           [this]() { setCollectionSeat(); }),
       mc_rtc::gui::Label("Seat",
@@ -3385,6 +3397,8 @@ void CollabPegInHoleController::addGui()
                          }),
       mc_rtc::gui::Label("Seed", [this]() { return std::to_string(pulseSeed_); }));
 
+  // The cue session (see CueProtocol): its own tab, since the Episode tab only needs one line of it.
+  cues_.addGui(*gui(), {"Collab", "Cues"});
 }
 
 void CollabPegInHoleController::addLog()
@@ -3447,6 +3461,7 @@ void CollabPegInHoleController::addLog()
   logger().addLogEntry("collab_pulse_seed", this, [this]() { return pulseSeed_; });
   logger().addLogEntry("collab_collection_seat", this, [this]() -> const Eigen::Vector3d & { return collectionSeat_; });
   logger().addLogEntry("collab_start_offset", this, [this]() -> Eigen::VectorXd { return Eigen::VectorXd(startOffset_); });
+  cues_.addLogEntries(logger());
   // --- Fixture alignment ---
   logger().addLogEntry("collab_align_offset", this, [this]() -> Eigen::VectorXd { return Eigen::VectorXd(alignOffset()); });
   logger().addLogEntry("collab_align_target", this, [this]() -> sva::PTransformd { return alignHoverPose(); });

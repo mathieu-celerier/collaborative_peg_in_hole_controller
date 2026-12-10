@@ -1,0 +1,207 @@
+// CueProtocol without a controller: the schedule, the screens per condition, the S-B switch,
+// and the datagrams a display receives.
+
+#include "CueProtocol.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+
+#define CHECK(cond)                                                     \
+  do                                                                    \
+  {                                                                     \
+    if(!(cond))                                                         \
+    {                                                                   \
+      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+      std::exit(1);                                                     \
+    }                                                                   \
+  } while(0)
+
+namespace
+{
+
+int openReceiver(int & port)
+{
+  int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  CHECK(::bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+  socklen_t len = sizeof(addr);
+  CHECK(::getsockname(s, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+  port = ntohs(addr.sin_port);
+  timeval tv{0, 200000};
+  ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  return s;
+}
+
+std::string receiveLast(int s)
+{
+  std::string last;
+  char buf[4096];
+  for(;;)
+  {
+    const auto n = ::recv(s, buf, sizeof(buf), MSG_DONTWAIT);
+    if(n <= 0)
+    {
+      break;
+    }
+    last.assign(buf, static_cast<size_t>(n));
+  }
+  return last;
+}
+
+mc_rtc::Configuration config(int port, const std::string & blocks)
+{
+  return mc_rtc::Configuration::fromYAMLData(
+      "enabled: true\nhost: 127.0.0.1\nport: " + std::to_string(port)
+      + "\nseed: 7\nmax_run: 2\nswitch_progress: [0.4, 0.4]\n"
+        "seat_offsets: [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0]]\n"
+      + blocks);
+}
+
+} // namespace
+
+int main()
+{
+  using C = CueProtocol::Condition;
+  int port = 0;
+  const int rx = openReceiver(port);
+
+  // --- Schedule: the default pilot, 10 C0 first, then 30 interleaved, run length <= 2 ---
+  {
+    CueProtocol cues;
+    cues.load(config(port, ""));
+    CHECK(cues.enabled());
+    const auto & s = cues.schedule();
+    CHECK(s.size() == 40);
+    std::map<C, int> count;
+    for(size_t i = 0; i < s.size(); ++i)
+    {
+      ++count[s[i].condition];
+      if(i < 10)
+      {
+        CHECK(s[i].condition == C::Control);
+      }
+      if(i >= 12)
+      {
+        CHECK(!(s[i].condition == s[i - 1].condition && s[i].condition == s[i - 2].condition));
+      }
+      CHECK(s[i].target >= 0 && s[i].target < 3);
+      CHECK(s[i].other >= 0 && s[i].other < 3 && s[i].other != s[i].target);
+    }
+    CHECK(count[C::Control] == 10 && count[C::GoalA] == 10 && count[C::GoalB] == 10 && count[C::SwitchB] == 10);
+    // The same seed gives the same session.
+    CueProtocol again;
+    again.load(config(port, ""));
+    for(size_t i = 0; i < s.size(); ++i)
+    {
+      CHECK(again.schedule()[i].condition == s[i].condition && again.schedule()[i].target == s[i].target);
+    }
+  }
+
+  // --- Screens per condition, the switch, redo, end of schedule ---
+  {
+    CueProtocol cues;
+    cues.load(config(port, "blocks:\n  - {conditions: [G-A], repeats: 1}\n  - {conditions: [G-B], repeats: 1}\n"
+                           "  - {conditions: [S-B], repeats: 1}\n  - {conditions: [X], repeats: 1}\n"
+                           "  - {conditions: [C0], repeats: 1}\n"));
+    const Eigen::Vector3d seat0(0.5, 0.0, 0.1);
+    receiveLast(rx);
+
+    // G-A
+    cues.startEpisode(1, seat0 + Eigen::Vector3d(0.0, -0.2, 0.1), seat0);
+    const int tA = cues.schedule()[0].target;
+    CHECK(cues.forA() == tA && cues.forB() == CueProtocol::ShowUnknown);
+    std::string msg = receiveLast(rx);
+    CHECK(msg.find("\"event\":\"start\"") != std::string::npos);
+    CHECK(msg.find("\"condition\":\"G-A\"") != std::string::npos);
+    CHECK(msg.find("\"for_a\":" + std::to_string(tA)) != std::string::npos);
+    CHECK(msg.find("\"for_b\":-1") != std::string::npos);
+    cues.stopEpisode();
+    CHECK(cues.forA() == CueProtocol::ShowIdle && cues.forB() == CueProtocol::ShowIdle);
+    CHECK(receiveLast(rx).find("\"event\":\"stop\"") != std::string::npos);
+
+    // Redo: the next episode runs G-A again.
+    cues.redoLastTrial();
+    cues.startEpisode(2, seat0, seat0);
+    CHECK(cues.trialIndex() == 0 && cues.forB() == CueProtocol::ShowUnknown);
+    cues.stopEpisode();
+
+    // G-B
+    cues.startEpisode(3, seat0, seat0);
+    CHECK(cues.forA() == CueProtocol::ShowUnknown && cues.forB() == cues.schedule()[1].target);
+    cues.stopEpisode();
+
+    // S-B: start 200 mm from the target, switch at 40 % of the way, not before 1 s.
+    const auto sb = cues.schedule()[2];
+    const Eigen::Vector3d target = seat0 + cues.seatOffsets()[static_cast<size_t>(sb.target)];
+    const Eigen::Vector3d start = target + Eigen::Vector3d(0.0, -0.2, 0.1);
+    cues.startEpisode(4, start, seat0);
+    CHECK(cues.forB() == sb.target);
+    double age = 0.0;
+    const double dt = 0.005;
+    // Already 50 % of the way at 0.5 s: too early.
+    cues.tick(true, target + Eigen::Vector3d(0.0, -0.1, 0.1), seat0, dt, 0.5);
+    CHECK(!cues.switched());
+    // 30 % of the way after 1 s: not yet.
+    cues.tick(true, target + Eigen::Vector3d(0.0, -0.14, 0.1), seat0, dt, 1.2);
+    CHECK(!cues.switched());
+    age = 1.3;
+    cues.tick(true, target + Eigen::Vector3d(0.0, -0.119, 0.1), seat0, dt, age);
+    CHECK(cues.switched() && cues.forB() == sb.other && cues.forA() == CueProtocol::ShowUnknown);
+    msg = receiveLast(rx);
+    CHECK(msg.find("\"event\":\"switch\"") != std::string::npos);
+    CHECK(msg.find("\"switched\":true") != std::string::npos);
+    cues.stopEpisode();
+
+    // X: each sees a different seat.
+    cues.startEpisode(5, seat0, seat0);
+    CHECK(cues.forA() == cues.schedule()[3].target && cues.forB() == cues.schedule()[3].other);
+    CHECK(cues.forA() != cues.forB());
+    cues.stopEpisode();
+
+    // C0
+    cues.startEpisode(6, seat0, seat0);
+    CHECK(cues.forA() == cues.forB() && cues.forA() >= 0);
+    cues.stopEpisode();
+
+    // Past the schedule: no cues, screens blank.
+    cues.startEpisode(7, seat0, seat0);
+    CHECK(cues.forA() == CueProtocol::ShowIdle && cues.forB() == CueProtocol::ShowIdle);
+    CHECK(cues.episodeLabel().find("finished") != std::string::npos);
+    cues.stopEpisode();
+
+    // Nearest seat.
+    cues.tick(false, seat0 + Eigen::Vector3d(0.1, 0.005, 0.0), seat0, dt, 0.0);
+    CHECK(cues.nearestSeat() == 1);
+    cues.tick(false, seat0 + Eigen::Vector3d(0.05, 0.05, 0.0), seat0, dt, 0.0);
+    CHECK(cues.nearestSeat() == -1);
+
+    // Heartbeat every 0.5 s.
+    receiveLast(rx);
+    for(int i = 0; i < 110; ++i)
+    {
+      cues.tick(false, seat0, seat0, dt, 0.0);
+    }
+    CHECK(receiveLast(rx).find("\"event\":\"heartbeat\"") != std::string::npos);
+  }
+
+  // --- A cue condition with one seat disables the cues instead of throwing ---
+  {
+    CueProtocol cues;
+    cues.load(mc_rtc::Configuration::fromYAMLData("enabled: true\nseat_offsets: [[0, 0, 0]]\n"));
+    CHECK(!cues.enabled());
+  }
+
+  ::close(rx);
+  std::printf("test_cues: OK\n");
+  return 0;
+}

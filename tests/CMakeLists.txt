@@ -36,3 +36,9 @@ add_test(NAME test_controller
 add_executable(test_remote_policy EXCLUDE_FROM_ALL test_remote_policy.cpp)
 target_link_libraries(test_remote_policy PUBLIC CollabPegInHoleController)
 target_include_directories(test_remote_policy PRIVATE "${PROJECT_SOURCE_DIR}/src")
+
+# CueProtocol alone: schedule, screens per condition, the S-B switch, the UDP datagrams.
+add_executable(test_cues test_cues.cpp)
+target_link_libraries(test_cues PUBLIC CollabPegInHoleController)
+target_include_directories(test_cues PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME test_cues COMMAND test_cues)

@@ -7,6 +7,7 @@
 
 #include <RBDyn/Jacobian.h>
 
+#include "CueProtocol.h"
 #include "IntentReplay.h"
 #include "PolicyPartner.h"
 #include "RemotePolicy.h"
@@ -162,6 +163,8 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
   const Eigen::Vector3d & collectionSeat() const { return collectionSeat_; }
   const Eigen::Vector4d & pulsePlan() const { return pulsePlan_; }
   bool nearPegStart() const { return startOffset_(0) > 1.5; }
+  const CueProtocol & cues() const { return cues_; }
+  CueProtocol & cues() { return cues_; }
   int pulseCount() const { return pulseCount_; }
   bool pulseActive() const { return pulseActive_; }
   double pulseLastMove() const { return pulseLastMove_; }
@@ -827,6 +830,8 @@ private:
   bool collectionSeatSetHere_ = false; // by the button this session, not from the config
   /** This episode's draw: [planned (0/1), peak N, duration s, direction offset rad]. */
   Eigen::Vector4d pulsePlan_ = Eigen::Vector4d::Zero();
+  /** Asymmetric cues on the participants' screens (`collection.cues`; off by default). */
+  CueProtocol cues_;
   bool pulseFired_ = false; // this episode's planned pulse has been fired
   bool pulseActive_ = false;
   bool pulseTest_ = false;

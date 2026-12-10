@@ -163,6 +163,11 @@ VECTOR_METADATA = {
     "pulse_plan": "collab_pulse_plan",
     "start_offset": "collab_start_offset",
     "collection_seat": "collab_collection_seat",
+    # Asymmetric-cue sessions (CueProtocol): this episode's trial, [condition (0 C0, 1 G-A,
+    # 2 G-B, 3 S-B, 4 X), target seat, other seat, switch progress, trial (1-based)], all -1
+    # without cues; and the seats as offsets from collection_seat, flattened [x0 y0 z0 x1 ...] m.
+    "cue_plan": "collab_cue_plan",
+    "cue_seat_offsets": "collab_cue_seat_offsets",
 }
 
 # The collection pulse, per sample, under disturbance/: a force OUR controller applied to the
@@ -173,6 +178,18 @@ DISTURBANCE_ENTRIES = {
     "pulse_force": "collab_pulse_force",
     "pulse_active": "collab_pulse_active",
     "pulse_test": "collab_pulse_test",
+}
+
+# Asymmetric cues, per sample, under cue/: what each person's screen showed (seat index, -1
+# "?", -2 nothing), whether the S-B switch has fired, the seat the plate is over (-1 none), and
+# the datagram counter (matches the display's own log). Not observations: the policy is never
+# shown a screen. Absent from logs before 2026-12-11.
+CUE_ENTRIES = {
+    "for_a": "collab_cue_for_a",
+    "for_b": "collab_cue_for_b",
+    "switched": "collab_cue_switched",
+    "nearest_seat": "collab_cue_nearest_seat",
+    "seq": "collab_cue_seq",
 }
 
 # Per sample, under measured/: the encoders' tool pose. In position control obs/tool_pose is the
@@ -528,6 +545,13 @@ def extract(episode, data, args):
             continue
         out["disturbance/" + name] = decimate(values[sl], factor, False)
         out["columns/" + name] = np.array(columns)
+
+    for name, entry in CUE_ENTRIES.items():
+        values, columns = gather(data, entry)
+        if values is None:
+            continue
+        out["cue/" + name] = decimate(values[sl], factor, False)
+        out["columns/cue_" + name] = np.array(columns)
 
     for name, entry in MEASURED_ENTRIES.items():
         values, columns = gather(data, entry)
