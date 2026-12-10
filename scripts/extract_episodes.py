@@ -168,6 +168,8 @@ VECTOR_METADATA = {
     # without cues; and the seats as offsets from collection_seat, flattened [x0 y0 z0 x1 ...] m.
     "cue_plan": "collab_cue_plan",
     "cue_seat_offsets": "collab_cue_seat_offsets",
+    # Each seat's heading (deg) from the reference seat's: 0, or 90 for a turned seat on the grid.
+    "cue_seat_yaws": "collab_cue_seat_yaws",
 }
 
 # The collection pulse, per sample, under disturbance/: a force OUR controller applied to the

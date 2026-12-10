@@ -83,25 +83,46 @@ class Screen:
         self.blink_until = 0.0
         self.no_signal = False
         self.test = False
-        self.seats = [(0.0, 0.0)]
+        self.seats = [(0.0, 0.0, 0.0)]
+        self.hole_spacing = 0.0  # 0: draw each seat as a circle; > 0: as the pair of pegs it sits on
+        self.hole_axis = 0.0  # rad, world direction from one hole to the other at heading 0
         self.drawn = None
+
+    def seat_pegs(self, seat):
+        """The two pegs a seat sits on (world offsets), or [centre] without hole geometry."""
+        x, y = seat[0], seat[1]
+        if self.hole_spacing <= 0.0:
+            return [(x, y)]
+        a = self.hole_axis + math.radians(seat[2] if len(seat) > 2 else 0.0)
+        dx, dy = 0.5 * self.hole_spacing * math.cos(a), 0.5 * self.hole_spacing * math.sin(a)
+        return [(x - dx, y - dy), (x + dx, y + dy)]
+
+    def pegs(self):
+        """Every peg, once: the seats share them on the grid."""
+        out = []
+        for seat in self.seats:
+            for p in self.seat_pegs(seat):
+                if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-3 for q in out):
+                    out.append(p)
+        return out
 
     def project(self, xy, w, h):
         """World offset -> canvas pixel: the reader's facing direction is up."""
         fx, fy = math.cos(self.facing), math.sin(self.facing)
         rx, ry = fy, -fx  # the reader's right
-        cx = sum(s[0] for s in self.seats) / len(self.seats)
-        cy = sum(s[1] for s in self.seats) / len(self.seats)
-        pts = [((s[0] - cx) * rx + (s[1] - cy) * ry, (s[0] - cx) * fx + (s[1] - cy) * fy) for s in self.seats]
-        span = max(max(abs(p[0]) for p in pts), max(abs(p[1]) for p in pts), 1e-3)
-        scale = 0.35 * min(w, h) / span
+        pts = self.pegs()
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+        rel = [((p[0] - cx) * rx + (p[1] - cy) * ry, (p[0] - cx) * fx + (p[1] - cy) * fy) for p in pts]
+        span = max(max(abs(p[0]) for p in rel), max(abs(p[1]) for p in rel), 1e-3)
+        scale = 0.28 * min(w, h) / span
         x, y = xy[0] - cx, xy[1] - cy
         u, v = x * rx + y * ry, x * fx + y * fy
         return w / 2 + scale * u, h / 2 - scale * v
 
     def draw(self, now):
         blink_off = now < self.blink_until and int((self.blink_until - now) * 4) % 2 == 1
-        key = (self.show, self.test, self.no_signal, tuple(self.seats), blink_off)
+        key = (self.show, self.test, self.no_signal, tuple(self.seats), self.hole_spacing, blink_off)
         if key == self.drawn:
             return False
         self.drawn = key
@@ -109,16 +130,31 @@ class Screen:
         c.delete("all")
         w = max(c.winfo_width(), 100)
         h = max(c.winfo_height(), 100)
-        r = 0.07 * min(w, h)
+        pairs = self.hole_spacing > 0.0
+        r = (0.035 if pairs else 0.07) * min(w, h)
         if self.test:
-            c.create_text(w / 2, 0.08 * h, text=f"screen read by {self.who}", fill=FG, font=("Helvetica", int(0.05 * h)))
+            c.create_text(w / 2, 0.06 * h, text=f"screen read by {self.who}", fill=FG, font=("Helvetica", int(0.05 * h)))
+            if pairs:
+                for p in self.pegs():
+                    x, y = self.project(p, w, h)
+                    c.create_oval(x - r, y - r, x + r, y + r, outline=FG, width=3)
             for i, s in enumerate(self.seats):
                 x, y = self.project(s, w, h)
-                c.create_oval(x - r, y - r, x + r, y + r, outline=FG, width=4)
-                c.create_text(x, y, text=str(i + 1), fill=FG, font=("Helvetica", int(r)))
-            c.create_text(w / 2, 0.94 * h, text="(you are here)", fill=SEAT, font=("Helvetica", int(0.03 * h)))
+                if not pairs:
+                    c.create_oval(x - r, y - r, x + r, y + r, outline=FG, width=4)
+                c.create_text(x, y, text=str(i + 1), fill=FG, font=("Helvetica", int(r if not pairs else 1.8 * r), "bold"))
+            c.create_text(w / 2, 0.94 * h, text="(you stand here)", fill=FG, font=("Helvetica", int(0.04 * h)))
         elif self.show == UNKNOWN:
             c.create_text(w / 2, h / 2, text="?", fill=FG, font=("Helvetica", int(0.6 * h), "bold"))
+        elif self.show >= 0 and pairs:
+            for p in self.pegs():
+                x, y = self.project(p, w, h)
+                c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=3)
+            if not blink_off and self.show < len(self.seats):
+                (x0, y0), (x1, y1) = [self.project(p, w, h) for p in self.seat_pegs(self.seats[self.show])]
+                c.create_line(x0, y0, x1, y1, fill=TARGET, width=int(0.8 * r), capstyle=tk.ROUND)
+                for x, y in ((x0, y0), (x1, y1)):
+                    c.create_oval(x - 1.3 * r, y - 1.3 * r, x + 1.3 * r, y + 1.3 * r, fill=TARGET, outline=TARGET)
         elif self.show >= 0:
             for i, s in enumerate(self.seats):
                 x, y = self.project(s, w, h)
@@ -165,7 +201,9 @@ class Display:
 
     def apply(self, msg, now):
         """Take one controller state. Returns True when a screen changed what it shows."""
-        seats = [tuple(s) for s in msg.get("seats") or [[0.0, 0.0]]]
+        seats = [tuple(s) for s in msg.get("seats") or [[0.0, 0.0, 0.0]]]
+        spacing = float(msg.get("hole_spacing", 0.0) or 0.0)
+        axis = math.radians(float(msg.get("hole_axis_deg", 0.0) or 0.0))
         test = msg.get("state") == "test"
         changed = False
         for who, key in (("A", "for_a"), ("B", "for_b")):
@@ -177,24 +215,28 @@ class Display:
                 s.blink_until = now + BLINK_FOR
             changed = changed or show != s.show or test != s.test
             s.show, s.test, s.seats = show, test, seats
+            s.hole_spacing, s.hole_axis = spacing, axis
         return changed
 
     def demo_msg(self):
-        seats = [[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]]
+        # The 3 x 2 grid (rows along x, 50 mm pitch, reference row 2), turned seats included.
+        seats = [[-0.05, 0.0, 0.0], [0.0, 0.0, 0.0], [0.05, 0.0, 0.0],
+                 [-0.025, -0.025, 90.0], [0.025, -0.025, 90.0], [-0.025, 0.025, 90.0], [0.025, 0.025, 90.0]]
         steps = [
             ("idle", "stop", IDLE, IDLE, "", False),
             ("test", "test", IDLE, IDLE, "", False),
             ("episode", "start", 0, 0, "C0", False),
-            ("episode", "start", 1, UNKNOWN, "G-A", False),
-            ("episode", "start", UNKNOWN, 2, "G-B", False),
+            ("episode", "start", 2, UNKNOWN, "G-A", False),
+            ("episode", "start", UNKNOWN, 4, "G-B", False),
             ("episode", "start", UNKNOWN, 0, "S-B", False),
-            ("episode", "switch", UNKNOWN, 1, "S-B", True),
-            ("episode", "start", 0, 2, "X", False),
+            ("episode", "switch", UNKNOWN, 5, "S-B", True),
+            ("episode", "start", 1, 6, "X", False),
         ]
         state, event, a, b, cond, sw = steps[self.demo_step % len(steps)]
         self.demo_step += 1
         return {"type": "cue", "seq": self.demo_step, "wall_time": time.time(), "event": event, "state": state,
-                "condition": cond, "for_a": a, "for_b": b, "switched": sw, "seats": seats}
+                "condition": cond, "for_a": a, "for_b": b, "switched": sw, "seats": seats,
+                "hole_spacing": 0.05, "hole_axis_deg": 90.0}
 
     def poll(self):
         now = time.time()

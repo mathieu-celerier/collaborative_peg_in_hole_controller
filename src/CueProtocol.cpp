@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 
@@ -22,19 +23,6 @@ namespace
 double wallTime()
 {
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
-std::string showName(int s)
-{
-  if(s == CueProtocol::ShowIdle)
-  {
-    return "nothing";
-  }
-  if(s == CueProtocol::ShowUnknown)
-  {
-    return "?";
-  }
-  return "seat " + std::to_string(s + 1);
 }
 
 } // namespace
@@ -100,19 +88,12 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
       switchProgressMax_ = std::clamp(range[1], switchProgressMin_, 0.95);
     }
   }
-  if(config.has("seat_offsets"))
+  if(!loadSeats(config))
   {
-    seatOffsets_.clear();
-    auto arr = config("seat_offsets");
-    for(size_t i = 0; i < arr.size(); ++i)
-    {
-      Eigen::Vector3d v = arr[i];
-      seatOffsets_.push_back(v);
-    }
-    if(seatOffsets_.empty())
-    {
-      seatOffsets_.push_back(Eigen::Vector3d::Zero());
-    }
+    enabled_ = false;
+    seatOffsets_ = {Eigen::Vector3d::Zero()};
+    seatYaws_ = {0.0};
+    return;
   }
   blocks_.clear();
   if(config.has("blocks"))
@@ -178,6 +159,105 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
   }
 }
 
+bool CueProtocol::loadSeats(const mc_rtc::Configuration & config)
+{
+  if(config.has("peg_grid"))
+  {
+    auto g = config("peg_grid");
+    double pitch = 0.0, dirDeg = 0.0;
+    int rows = 3, ref = 1;
+    bool turned = false;
+    g("pitch", pitch);
+    g("rows", rows);
+    g("row_direction_deg", dirDeg);
+    g("reference_row", ref);
+    g("turned", turned);
+    if(pitch <= 0.0 || rows < 1 || ref < 1 || ref > rows)
+    {
+      mc_rtc::log::error("[CueProtocol] collection.cues.peg_grid needs pitch > 0 and 1 <= reference_row <= rows "
+                         "(got pitch {}, rows {}, reference_row {}): cues disabled.",
+                         pitch, rows, ref);
+      return false;
+    }
+    // c: from one row to the next; r: across a row, from the first column to the second.
+    const double a = dirDeg * M_PI / 180.0;
+    const Eigen::Vector3d c(std::cos(a), std::sin(a), 0.0);
+    const Eigen::Vector3d r(-std::sin(a), std::cos(a), 0.0);
+    seatOffsets_.clear();
+    seatYaws_.clear();
+    for(int i = 0; i < rows; ++i)
+    {
+      seatOffsets_.push_back((i - (ref - 1)) * pitch * c);
+      seatYaws_.push_back(0.0);
+    }
+    if(turned)
+    {
+      for(int j = 0; j < 2; ++j)
+      {
+        for(int i = 0; i + 1 < rows; ++i)
+        {
+          seatOffsets_.push_back((i + 0.5 - (ref - 1)) * pitch * c + (j - 0.5) * pitch * r);
+          seatYaws_.push_back(90.0);
+        }
+      }
+    }
+    holeSpacing_ = pitch;
+    holeAxisDeg_ = dirDeg + 90.0;
+    return true;
+  }
+  if(config.has("seat_offsets"))
+  {
+    seatOffsets_.clear();
+    auto arr = config("seat_offsets");
+    for(size_t i = 0; i < arr.size(); ++i)
+    {
+      Eigen::Vector3d v = arr[i];
+      seatOffsets_.push_back(v);
+    }
+    if(seatOffsets_.empty())
+    {
+      seatOffsets_.push_back(Eigen::Vector3d::Zero());
+    }
+  }
+  seatYaws_.assign(seatOffsets_.size(), 0.0);
+  if(config.has("seat_yaws_deg"))
+  {
+    std::vector<double> yaws = config("seat_yaws_deg");
+    if(yaws.size() != seatOffsets_.size())
+    {
+      mc_rtc::log::error("[CueProtocol] collection.cues.seat_yaws_deg has {} values for {} seats: cues disabled.",
+                         yaws.size(), seatOffsets_.size());
+      return false;
+    }
+    seatYaws_ = yaws;
+  }
+  config("hole_spacing", holeSpacing_);
+  config("hole_axis_deg", holeAxisDeg_);
+  return true;
+}
+
+std::string CueProtocol::show(int s) const
+{
+  if(s == ShowIdle)
+  {
+    return "nothing";
+  }
+  if(s == ShowUnknown)
+  {
+    return "?";
+  }
+  return seatName(s);
+}
+
+std::string CueProtocol::seatName(int i) const
+{
+  if(i < 0 || i >= static_cast<int>(seatYaws_.size()))
+  {
+    return "seat ?";
+  }
+  return fmt::format("seat {}{}", i + 1, seatYaws_[static_cast<size_t>(i)] != 0.0 ? " (turned)" : "");
+}
+
 void CueProtocol::buildSchedule()
 {
   schedule_.clear();
@@ -229,16 +309,16 @@ std::string CueProtocol::describe(const Trial & t) const
   switch(t.condition)
   {
     case Condition::Control:
-      return fmt::format("C0, seat {} (both see it)", t.target + 1);
+      return fmt::format("C0, {} (both see it)", seatName(t.target));
     case Condition::GoalA:
-      return fmt::format("G-A, seat {} (only A sees it)", t.target + 1);
+      return fmt::format("G-A, {} (only A sees it)", seatName(t.target));
     case Condition::GoalB:
-      return fmt::format("G-B, seat {} (only B sees it)", t.target + 1);
+      return fmt::format("G-B, {} (only B sees it)", seatName(t.target));
     case Condition::SwitchB:
-      return fmt::format("S-B, seat {} then seat {} at {:.0f} % of the way (only B sees it)", t.target + 1,
-                         t.other + 1, 100.0 * t.switchProgress);
+      return fmt::format("S-B, {} then {} at {:.0f} % of the way (only B sees it)", seatName(t.target),
+                         seatName(t.other), 100.0 * t.switchProgress);
     case Condition::Conflict:
-      return fmt::format("X, A sees seat {}, B sees seat {}", t.target + 1, t.other + 1);
+      return fmt::format("X, A sees {}, B sees {}", seatName(t.target), seatName(t.other));
   }
   return "?";
 }
@@ -360,8 +440,8 @@ void CueProtocol::tick(bool recording, const Eigen::Vector3d & tool, const Eigen
     {
       switched_ = true;
       forB_ = trial_.other;
-      mc_rtc::log::info("[CueProtocol] Episode {}: B's target switched to seat {} ({:.0f} mm from seat {})",
-                        episodeId_, trial_.other + 1, 1000.0 * d, trial_.target + 1);
+      mc_rtc::log::info("[CueProtocol] Episode {}: B's target switched to {} ({:.0f} mm from {})", episodeId_,
+                        seatName(trial_.other), 1000.0 * d, seatName(trial_.target));
       send("switch");
     }
   }
@@ -431,15 +511,17 @@ void CueProtocol::send(const std::string & event)
   std::string seats;
   for(size_t i = 0; i < seatOffsets_.size(); ++i)
   {
-    seats += fmt::format("{}[{:.4f},{:.4f}]", i ? "," : "", seatOffsets_[i].x(), seatOffsets_[i].y());
+    seats += fmt::format("{}[{:.4f},{:.4f},{:.1f}]", i ? "," : "", seatOffsets_[i].x(), seatOffsets_[i].y(),
+                         seatYaws_[i]);
   }
   ++seq_;
   const std::string msg = fmt::format(
       "{{\"type\":\"cue\",\"seq\":{},\"wall_time\":{:.6f},\"event\":\"{}\",\"state\":\"{}\",\"episode\":{},"
-      "\"trial\":{},\"n_trials\":{},\"condition\":\"{}\",\"for_a\":{},\"for_b\":{},\"switched\":{},\"seats\":[{}]}}",
+      "\"trial\":{},\"n_trials\":{},\"condition\":\"{}\",\"for_a\":{},\"for_b\":{},\"switched\":{},\"seats\":[{}],"
+      "\"hole_spacing\":{:.4f},\"hole_axis_deg\":{:.1f}}}",
       seq_, wallTime(), event, testPattern_ ? "test" : (inEpisode_ ? "episode" : "idle"), episodeId_,
       trialIndex_ + 1, schedule_.size(), inEpisode_ ? name(trial_.condition) : "", forA_, forB_,
-      switched_ ? "true" : "false", seats);
+      switched_ ? "true" : "false", seats, holeSpacing_, holeAxisDeg_);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(static_cast<uint16_t>(port_));
@@ -482,11 +564,11 @@ void CueProtocol::addGui(mc_rtc::gui::StateBuilder & gui, const std::vector<std:
                  mc_rtc::gui::Checkbox(
                      "Cues on", [this]() { return enabled_; }, [this]() { enabled(!enabled_); }),
                  mc_rtc::gui::Label("Trial", [this]() { return episodeLabel(); }),
-                 mc_rtc::gui::Label("A's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : showName(forA_); }),
-                 mc_rtc::gui::Label("B's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : showName(forB_); }),
-                 mc_rtc::gui::Label("Plate is over",
+                 mc_rtc::gui::Label("A's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : show(forA_); }),
+                 mc_rtc::gui::Label("B's screen shows", [this]() { return testPattern_ ? std::string("test pattern") : show(forB_); }),
+                 mc_rtc::gui::Label("Plate is over (position only)",
                                     [this]()
-                                    { return nearestSeat_ < 0 ? std::string("no seat") : showName(nearestSeat_); }),
+                                    { return nearestSeat_ < 0 ? std::string("no seat") : seatName(nearestSeat_); }),
                  mc_rtc::gui::Button("Redo the last trial next", [this]() { redoLastTrial(); }),
                  mc_rtc::gui::Button("Show the test pattern", [this]() { testPattern(); }),
                  mc_rtc::gui::Button("Blank the screens", [this]() { blank(); }),
@@ -520,6 +602,9 @@ void CueProtocol::addLogEntries(mc_rtc::Logger & logger)
   logger.addLogEntry("collab_cue_nearest_seat", this, [this]() { return nearestSeat_; });
   logger.addLogEntry("collab_cue_seq", this, [this]() { return seq_; });
   logger.addLogEntry("collab_cue_seed", this, [this]() { return seed_; });
+  logger.addLogEntry("collab_cue_seat_yaws", this,
+                     [this]() -> Eigen::VectorXd
+                     { return Eigen::Map<const Eigen::VectorXd>(seatYaws_.data(), static_cast<Eigen::Index>(seatYaws_.size())); });
   logger.addLogEntry("collab_cue_seat_offsets", this,
                      [this]() -> Eigen::VectorXd
                      {

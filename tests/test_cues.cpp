@@ -194,6 +194,51 @@ int main()
     CHECK(receiveLast(rx).find("\"event\":\"heartbeat\"") != std::string::npos);
   }
 
+  // --- The 3 x 2 peg grid: 3 straight seats, and 4 turned ones with `turned` ---
+  {
+    const std::string grid = "enabled: true\nhost: 127.0.0.1\nport: " + std::to_string(port)
+                             + "\nseed: 3\npeg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0, reference_row: 2";
+    CueProtocol straight;
+    straight.load(mc_rtc::Configuration::fromYAMLData(grid + "}\n"));
+    CHECK(straight.enabled());
+    CHECK(straight.seatOffsets().size() == 3);
+    // Rows run along +x; the reference row (2) is the collection seat.
+    CHECK(straight.seatOffsets()[0].isApprox(Eigen::Vector3d(-0.05, 0.0, 0.0)));
+    CHECK(straight.seatOffsets()[1].norm() < 1e-12);
+    CHECK(straight.seatOffsets()[2].isApprox(Eigen::Vector3d(0.05, 0.0, 0.0)));
+    for(double y : straight.seatYaws())
+    {
+      CHECK(y == 0.0);
+    }
+
+    CueProtocol turned;
+    turned.load(mc_rtc::Configuration::fromYAMLData(grid + ", turned: true}\n"));
+    CHECK(turned.seatOffsets().size() == 7);
+    // Column 1 (y -0.025), rows 1-2: halfway between rows 1 and 2, i.e. x -0.025.
+    CHECK(turned.seatOffsets()[3].isApprox(Eigen::Vector3d(-0.025, -0.025, 0.0)));
+    CHECK(turned.seatOffsets()[6].isApprox(Eigen::Vector3d(0.025, 0.025, 0.0)));
+    CHECK(turned.seatYaws()[2] == 0.0 && turned.seatYaws()[3] == 90.0 && turned.seatYaws()[6] == 90.0);
+    CHECK(turned.seatName(4) == "seat 5 (turned)" && turned.seatName(0) == "seat 1");
+    // Every turned seat is distinct from every straight one by position, so "plate is over" can tell them apart.
+    for(size_t i = 0; i < 3; ++i)
+    {
+      for(size_t j = 3; j < 7; ++j)
+      {
+        CHECK((turned.seatOffsets()[i] - turned.seatOffsets()[j]).norm() > 0.03);
+      }
+    }
+    receiveLast(rx);
+    turned.testPattern();
+    const std::string msg = receiveLast(rx);
+    CHECK(msg.find("\"hole_spacing\":0.0500") != std::string::npos);
+    CHECK(msg.find("\"hole_axis_deg\":90.0") != std::string::npos);
+    CHECK(msg.find("[-0.0250,-0.0250,90.0]") != std::string::npos);
+
+    CueProtocol bad;
+    bad.load(mc_rtc::Configuration::fromYAMLData("enabled: true\npeg_grid: {pitch: 0.05, rows: 3, reference_row: 4}\n"));
+    CHECK(!bad.enabled());
+  }
+
   // --- A cue condition with one seat disables the cues instead of throwing ---
   {
     CueProtocol cues;

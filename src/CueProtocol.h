@@ -27,6 +27,14 @@
  * Every trial's target seat, switch seat and switch point are drawn with it, so the whole
  * session is known in advance and printed in the controller's log.
  *
+ * A seat is a position (an offset from the collection seat, world frame) and a heading: the
+ * plate's turn about the vertical from the reference seat's, 0 or 90 deg on the peg grid. The
+ * plate carries one pair of holes, so a seat is "these two pegs". `peg_grid` generates the
+ * seats of a grid of `rows` rows of two pegs at a square `pitch`: one seat per row at 0 deg and,
+ * with `turned`, one per pair of neighbouring rows in each column at 90 deg (3 + 4 on the
+ * 3 x 2 fixture). The turned seats need the plate's yaw free; the heading is only told and
+ * logged here, the controller does not check it.
+ *
  * Conditions (the integer is what collab_cue_condition logs):
  *  - 0 "C0":  both see the target (the 12-02 protocol: control).
  *  - 1 "G-A": only A sees the target; B sees "?".
@@ -102,6 +110,11 @@ public:
   int nearestSeat() const { return nearestSeat_; }
   int sentCount() const { return seq_; }
   const std::vector<Eigen::Vector3d> & seatOffsets() const { return seatOffsets_; }
+  const std::vector<double> & seatYaws() const { return seatYaws_; }
+  /** "seat 4 (turned)": 1-based, as on the screens. */
+  std::string seatName(int i) const;
+  /** What a screen shows, in words: "nothing", "?", or the seat's name. */
+  std::string show(int s) const;
 
   static const char * name(Condition c);
   static bool parse(const std::string & s, Condition & c);
@@ -114,6 +127,12 @@ private:
   bool enabled_ = false;
   bool loaded_ = false;
   std::vector<Eigen::Vector3d> seatOffsets_ = {Eigen::Vector3d::Zero()};
+  std::vector<double> seatYaws_ = {0.0}; // deg, from the reference seat's heading
+  /** For the display: the distance between the plate's two holes, and the world direction (deg)
+   * from one to the other at heading 0. 0 spacing: the screens draw circles, not peg pairs. */
+  double holeSpacing_ = 0.0;
+  double holeAxisDeg_ = 0.0;
+  bool loadSeats(const mc_rtc::Configuration & config);
   struct Block
   {
     std::vector<Condition> conditions;

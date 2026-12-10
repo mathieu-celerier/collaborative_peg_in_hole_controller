@@ -321,9 +321,17 @@ kinova_bota_peg_plate: &peg_plate_block
       host: 127.0.0.1 # where cue_display.py listens
       port: 5700
       # Seat positions as offsets from the collection seat ("Set seat here" = seat 1), world
-      # frame, m. The cue conditions need at least two; measure them on the fixture.
+      # frame, m. The cue conditions need at least two; measure them on the fixture. Optional:
+      # seat_yaws_deg (one per seat, the plate's turn from seat 1's heading), and hole_spacing
+      # (m) + hole_axis_deg (world direction between the plate's two holes at heading 0) to have
+      # the screens draw peg pairs instead of circles.
       seat_offsets:
         - [0.0, 0.0, 0.0]
+      # Or, instead of seat_offsets: a grid of `rows` rows of two pegs at a square `pitch`.
+      # Seats 1..rows: one per row, heading 0 ("Set seat here" on `reference_row`). With
+      # `turned`, then one per pair of neighbouring rows in each column, heading 90 deg (the
+      # plate's yaw must be free for those). row_direction_deg: world direction from row 1 to row 2.
+      # peg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0.0, reference_row: 1, turned: false}
       # The pilot: a control block, then G-A / G-B / S-B interleaved. Conditions: C0 (both see
       # the target), G-A (only A), G-B (only B), S-B (only B, and it moves to another seat once
       # the plate has covered `switch_progress` of the way), X (A and B see different seats).
