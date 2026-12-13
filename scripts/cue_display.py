@@ -41,10 +41,14 @@ IDLE = -2
 UNKNOWN = -1
 NO_SIGNAL_AFTER = 2.0  # s
 BLINK_FOR = 1.0  # s, after a switch
+SWITCH_TRAIL_FOR = 3.0  # s, the old target and an arrow stay on after a switch
 BG = "black"
 FG = "white"
 TARGET = "#2ecc40"
-SEAT = "#555555"
+OLD_TARGET = "#1e5a26"
+SEAT = "#9a9a9a"
+DIM = "#777777"
+FONT = "DejaVu Sans"
 
 
 def parse_pairs(items, cast, name):
@@ -81,6 +85,8 @@ class Screen:
         self.facing = math.radians(facing_deg)
         self.show = IDLE
         self.blink_until = 0.0
+        self.prev_show = IDLE  # the target before the last switch
+        self.trail_until = 0.0
         self.no_signal = False
         self.test = False
         self.seats = [(0.0, 0.0, 0.0)]
@@ -115,14 +121,30 @@ class Screen:
         cy = sum(p[1] for p in pts) / len(pts)
         rel = [((p[0] - cx) * rx + (p[1] - cy) * ry, (p[0] - cx) * fx + (p[1] - cy) * fy) for p in pts]
         span = max(max(abs(p[0]) for p in rel), max(abs(p[1]) for p in rel), 1e-3)
-        scale = 0.28 * min(w, h) / span
+        scale = 0.30 * min(w, h) / span
         x, y = xy[0] - cx, xy[1] - cy
         u, v = x * rx + y * ry, x * fx + y * fy
         return w / 2 + scale * u, h / 2 - scale * v
 
+    def anchors(self, c, w, h):
+        """Who stands where, on every screen that shows a map: the reader at the bottom."""
+        c.create_rectangle(0.30 * w, 0.975 * h, 0.70 * w, h, fill=FG, outline=FG)
+        c.create_text(w / 2, 0.965 * h, anchor="s", text="you", fill=FG, font=(FONT, int(0.04 * h), "bold"))
+        c.create_rectangle(0.30 * w, 0, 0.70 * w, 0.012 * h, fill=DIM, outline=DIM)
+        c.create_text(w / 2, 0.022 * h, anchor="n", text="your partner", fill=DIM, font=(FONT, int(0.035 * h)))
+
+    def plate(self, c, seat, w, h, r, color):
+        """The plate on a seat, seen from above: a bar over its two pegs, holes drawn on them."""
+        (x0, y0), (x1, y1) = [self.project(p, w, h) for p in self.seat_pegs(seat)]
+        c.create_line(x0, y0, x1, y1, fill=color, width=int(3.4 * r), capstyle=tk.ROUND)
+        for x, y in ((x0, y0), (x1, y1)):
+            c.create_oval(x - 0.8 * r, y - 0.8 * r, x + 0.8 * r, y + 0.8 * r, fill=BG, outline=BG)
+        return 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+
     def draw(self, now):
         blink_off = now < self.blink_until and int((self.blink_until - now) * 4) % 2 == 1
-        key = (self.show, self.test, self.no_signal, tuple(self.seats), self.hole_spacing, blink_off)
+        trail = now < self.trail_until and 0 <= self.prev_show < len(self.seats)
+        key = (self.show, self.test, self.no_signal, tuple(self.seats), self.hole_spacing, blink_off, trail)
         if key == self.drawn:
             return False
         self.drawn = key
@@ -131,41 +153,51 @@ class Screen:
         w = max(c.winfo_width(), 100)
         h = max(c.winfo_height(), 100)
         pairs = self.hole_spacing > 0.0
-        r = (0.035 if pairs else 0.07) * min(w, h)
+        r = (0.04 if pairs else 0.07) * min(w, h)
         if self.test:
-            c.create_text(w / 2, 0.06 * h, text=f"screen read by {self.who}", fill=FG, font=("Helvetica", int(0.05 * h)))
+            c.create_text(0.03 * w, 0.05 * h, anchor="nw", text=f"screen read by {self.who}", fill=FG,
+                          font=(FONT, int(0.045 * h)))
             if pairs:
                 for p in self.pegs():
                     x, y = self.project(p, w, h)
-                    c.create_oval(x - r, y - r, x + r, y + r, outline=FG, width=3)
+                    c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=4)
             for i, s in enumerate(self.seats):
                 x, y = self.project(s, w, h)
                 if not pairs:
                     c.create_oval(x - r, y - r, x + r, y + r, outline=FG, width=4)
-                c.create_text(x, y, text=str(i + 1), fill=FG, font=("Helvetica", int(r if not pairs else 1.8 * r), "bold"))
-            c.create_text(w / 2, 0.94 * h, text="(you stand here)", fill=FG, font=("Helvetica", int(0.04 * h)))
+                c.create_text(x, y, text=str(i + 1), fill=FG, font=(FONT, int(r if not pairs else 1.2 * r), "bold"))
+            self.anchors(c, w, h)
         elif self.show == UNKNOWN:
-            c.create_text(w / 2, h / 2, text="?", fill=FG, font=("Helvetica", int(0.6 * h), "bold"))
+            c.create_text(w / 2, h / 2, text="?", fill=FG, font=(FONT, int(0.5 * h), "bold"))
+            self.anchors(c, w, h)
         elif self.show >= 0 and pairs:
             for p in self.pegs():
                 x, y = self.project(p, w, h)
-                c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=3)
-            if not blink_off and self.show < len(self.seats):
-                (x0, y0), (x1, y1) = [self.project(p, w, h) for p in self.seat_pegs(self.seats[self.show])]
-                c.create_line(x0, y0, x1, y1, fill=TARGET, width=int(0.8 * r), capstyle=tk.ROUND)
-                for x, y in ((x0, y0), (x1, y1)):
-                    c.create_oval(x - 1.3 * r, y - 1.3 * r, x + 1.3 * r, y + 1.3 * r, fill=TARGET, outline=TARGET)
+                c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=4)
+            old = self.plate(c, self.seats[self.prev_show], w, h, r, OLD_TARGET) if trail else None
+            if self.show < len(self.seats):
+                new = self.plate(c, self.seats[self.show], w, h, r, BG if blink_off else TARGET)
+                if old is not None and math.hypot(new[0] - old[0], new[1] - old[1]) > 1.0:
+                    d = math.hypot(new[0] - old[0], new[1] - old[1])
+                    ux, uy = (new[0] - old[0]) / d, (new[1] - old[1]) / d
+                    c.create_line(old[0] + 0.1 * d * ux, old[1] + 0.1 * d * uy, new[0], new[1],
+                                  fill=FG, width=int(0.35 * r), arrow=tk.LAST,
+                                  arrowshape=(1.2 * r, 1.4 * r, 0.6 * r))
+            if trail:
+                c.create_text(0.15 * w, h / 2, text="changed", fill=FG, font=(FONT, int(0.06 * h), "bold"))
+            self.anchors(c, w, h)
         elif self.show >= 0:
             for i, s in enumerate(self.seats):
                 x, y = self.project(s, w, h)
                 if i == self.show:
                     if not blink_off:
                         c.create_oval(x - r, y - r, x + r, y + r, fill=TARGET, outline=TARGET)
-                        c.create_text(x, y, text=str(i + 1), fill=BG, font=("Helvetica", int(r), "bold"))
+                        c.create_text(x, y, text=str(i + 1), fill=BG, font=(FONT, int(r), "bold"))
                 else:
-                    c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=3)
+                    c.create_oval(x - r, y - r, x + r, y + r, outline=SEAT, width=4)
+            self.anchors(c, w, h)
         if self.no_signal:
-            c.create_text(10, h - 10, anchor="sw", text="no signal", fill="#aa3333", font=("Helvetica", 14))
+            c.create_text(0.97 * w, 0.97 * h, anchor="se", text="no signal", fill="#cc3333", font=(FONT, int(0.03 * h)))
         return True
 
 
@@ -213,6 +245,9 @@ class Display:
                 show = IDLE
             if s.show >= 0 and show >= 0 and show != s.show and msg.get("event") in ("switch", "heartbeat"):
                 s.blink_until = now + BLINK_FOR
+                s.prev_show, s.trail_until = s.show, now + SWITCH_TRAIL_FOR
+            elif show != s.show:
+                s.trail_until = 0.0
             changed = changed or show != s.show or test != s.test
             s.show, s.test, s.seats = show, test, seats
             s.hole_spacing, s.hole_axis = spacing, axis
