@@ -285,6 +285,15 @@ kinova_bota_peg_plate: &peg_plate_block
   # from the seat, turned by a uniform draw in +-spread_deg (180 = any direction). Logged:
   # collab_pulse_force/active/test/plan/count/seed, collab_collection_seat. Capped at 15 N and
   # 1 s whatever is configured. Off here: simulated datasets must not change.
+  # The operator's DualShock 4 (Collab > Game pad): X start, O success, [] failure; with L1
+  # held, triangle start pose, d-pad up lift / down Compliant / left Initial / right Align;
+  # Options cue test pattern, Share blank screens, L1+Share redo the last trial. On by default
+  # on hardware (nothing happens while it is unplugged); never read under mc_mujoco unless
+  # in_sim, so batch simulations cannot take a press. Logged: collab_gamepad_action.
+  # gamepad:
+  #   enabled: true
+  #   device: /dev/input/js0
+  #   in_sim: false
   collection:
     start_range: [0.05, 0.05, 0.02] # m, half-ranges
     # Episode tab defaults: "Go to start pose" draws a random start (else it goes to home), and

@@ -42,3 +42,8 @@ add_executable(test_cues test_cues.cpp)
 target_link_libraries(test_cues PUBLIC CollabPegInHoleController)
 target_include_directories(test_cues PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME test_cues COMMAND test_cues)
+
+add_executable(test_gamepad test_gamepad.cpp)
+target_link_libraries(test_gamepad PUBLIC CollabPegInHoleController)
+target_include_directories(test_gamepad PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME test_gamepad COMMAND test_gamepad)

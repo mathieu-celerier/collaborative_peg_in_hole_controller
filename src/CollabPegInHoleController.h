@@ -8,6 +8,7 @@
 #include <RBDyn/Jacobian.h>
 
 #include "CueProtocol.h"
+#include "Gamepad.h"
 #include "IntentReplay.h"
 #include "PolicyPartner.h"
 #include "RemotePolicy.h"
@@ -138,6 +139,8 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
   /** The Episode tab's Success / Failure: label and stop in one press (the lift and the move to
    * the next start follow a success when they are ticked). */
   void finishEpisode(const std::string & outcome);
+  /** The operator's Start episode (button or game pad): start, and hand the plate to the people. */
+  void operatorStartEpisode();
   /** One line telling the operator what to do next, from the state the controller is in. */
   std::string episodeStep() const;
 
@@ -832,6 +835,18 @@ private:
   Eigen::Vector4d pulsePlan_ = Eigen::Vector4d::Zero();
   /** Asymmetric cues on the participants' screens (`collection.cues`; off by default). */
   CueProtocol cues_;
+  /** The operator's DualShock 4 (`gamepad`): the Episode tab's actions on its buttons, see
+   * updateGamepad(). On by default on hardware, off under mc_mujoco unless `gamepad.in_sim`, so a
+   * batch of simulations never takes a press meant for the real arm. */
+  Gamepad gamepad_;
+  bool gamepadEnabled_ = true;
+  bool gamepadInSim_ = false; // gamepad.in_sim: also read it under mc_mujoco (rehearsals)
+  bool underSim_ = false; // decided in reset()
+  double gamepadClock_ = 0.0; // s, paces the reconnection attempts
+  int gamepadAction_ = 0; // logged: the action taken this tick (GamepadAction), 0 none
+  std::string gamepadLast_ = "none yet";
+  bool gamepadActive() const { return gamepadEnabled_ && (!underSim_ || gamepadInSim_); }
+  void updateGamepad();
   bool pulseFired_ = false; // this episode's planned pulse has been fired
   bool pulseActive_ = false;
   bool pulseTest_ = false;

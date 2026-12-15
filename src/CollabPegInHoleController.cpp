@@ -166,6 +166,16 @@ CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm
         }
       }
     }
+    if(rconfig.has("gamepad"))
+    {
+      auto gconfig = rconfig("gamepad");
+      gconfig("enabled", gamepadEnabled_);
+      gconfig("in_sim", gamepadInSim_);
+      if(gconfig.has("device"))
+      {
+        gamepad_.device(static_cast<std::string>(gconfig("device")));
+      }
+    }
     if(rconfig.has("collection"))
     {
       // Real data collection: the randomised start and the disturbance pulse. See the yaml.
@@ -824,6 +834,9 @@ bool CollabPegInHoleController::runObserverPipelines()
 
 bool CollabPegInHoleController::run()
 {
+  // First, like the GUI's requests (served before the controller runs): a press acts this tick.
+  updateGamepad();
+
   updateHoming();
 
   // Refresh the reconstructed external wrench every tick, not only from updateDualCompliance()
@@ -888,6 +901,8 @@ bool CollabPegInHoleController::run()
 void CollabPegInHoleController::reset(const mc_control::ControllerResetData & reset_data)
 {
   mc_control::fsm::Controller::reset(reset_data);
+  // The same probe as applySimForceSensorCalibration(): only mc_mujoco registers it.
+  underSim_ = datastore().has(robot().name() + "::SetPDGains");
   applySimForceSensorCalibration();
   requestState("Initial");
 }
@@ -2935,6 +2950,111 @@ void CollabPegInHoleController::stopEpisode(bool deinsertOnSuccess)
   }
 }
 
+void CollabPegInHoleController::operatorStartEpisode()
+{
+  startEpisode();
+  if(requestedState_ == "Initial")
+  {
+    requestState("Compliant");
+  }
+  else if(requestedState_ == "Align")
+  {
+    // An episode is the people's: the plate is handed back.
+    requestState("Compliant");
+  }
+  else if(requestedState_ == "Deinsert")
+  {
+    mc_rtc::log::warning("[CollabPegInHoleController] Episode started during "
+                         "the de-insert lift: press Go to Compliant after it.");
+  }
+}
+
+namespace
+{
+// Logged as collab_gamepad_action on the tick of the press; -1 is a move refused without L1.
+enum GamepadAction
+{
+  GpNone = 0,
+  GpStart = 1,
+  GpSuccess = 2,
+  GpFailure = 3,
+  GpStartPose = 4,
+  GpDeinsert = 5,
+  GpCompliant = 6,
+  GpInitial = 7,
+  GpAlign = 8,
+  GpTestPattern = 9,
+  GpBlank = 10,
+  GpRedo = 11,
+  GpRefused = -1
+};
+
+const char * gamepadHelp = "X start  O success  [] failure  |  hold L1: /\\ start pose, up lift, down Compliant, "
+                           "left Initial, right Align  |  Options test pattern, Share blank, L1+Share redo trial";
+} // namespace
+
+void CollabPegInHoleController::updateGamepad()
+{
+  gamepadAction_ = GpNone;
+  gamepadClock_ += timeStep;
+  if(!gamepadActive())
+  {
+    if(gamepad_.connected())
+    {
+      gamepad_.close();
+    }
+    return;
+  }
+  using B = Gamepad::Button;
+  for(const B b : gamepad_.poll(gamepadClock_))
+  {
+    // Anything that moves the arm on its own needs L1 held, so a bumped pad cannot send it home.
+    const bool shift = gamepad_.held(B::L1);
+    int action = GpNone;
+    const char * what = "";
+    switch(b)
+    {
+      case B::Cross: action = GpStart, what = "Start episode"; break;
+      case B::Circle: action = GpSuccess, what = "Success (stop)"; break;
+      case B::Square: action = GpFailure, what = "Failure (stop)"; break;
+      case B::Triangle: action = shift ? GpStartPose : GpRefused, what = "Go to start pose"; break;
+      case B::Up: action = shift ? GpDeinsert : GpRefused, what = "De-insert"; break;
+      case B::Down: action = shift ? GpCompliant : GpRefused, what = "Go to Compliant"; break;
+      case B::Left: action = shift ? GpInitial : GpRefused, what = "Go to Initial"; break;
+      case B::Right: action = shift ? GpAlign : GpRefused, what = "Align"; break;
+      case B::Options: action = GpTestPattern, what = "Show the test pattern"; break;
+      case B::Share: action = shift ? GpRedo : GpBlank, what = shift ? "Redo the last trial next" : "Blank the screens"; break;
+      default: continue;
+    }
+    switch(action)
+    {
+      case GpStart: operatorStartEpisode(); break;
+      case GpSuccess: finishEpisode("success"); break;
+      case GpFailure: finishEpisode("failure"); break;
+      case GpStartPose: requestStartPose(); break;
+      case GpDeinsert: requestDeinsert(); break;
+      case GpCompliant: requestState("Compliant"); break;
+      case GpInitial: requestState("Initial"); break;
+      case GpAlign: requestAlign(); break;
+      case GpTestPattern: cues_.testPattern(); break;
+      case GpBlank: cues_.blank(); break;
+      case GpRedo: cues_.redoLastTrial(); break;
+      default: break;
+    }
+    gamepadAction_ = action;
+    gamepadLast_ = action == GpRefused ? fmt::format("{}: refused, hold L1 ({})", what, Gamepad::name(b))
+                                       : fmt::format("{} ({})", what, Gamepad::name(b));
+    if(action == GpRefused)
+    {
+      mc_rtc::log::warning("[CollabPegInHoleController] Game pad: {}", gamepadLast_);
+    }
+    else
+    {
+      mc_rtc::log::info("[CollabPegInHoleController] Game pad: {}", gamepadLast_);
+    }
+  }
+}
+
 void CollabPegInHoleController::finishEpisode(const std::string & outcome)
 {
   if(!recording_)
@@ -3089,25 +3209,7 @@ void CollabPegInHoleController::addGui()
       // Compliant (the Initial state waits for homing to finish first). Only the button does
       // this: SimHumanPartner calls startEpisode() directly and requests its own states, so
       // simulated episodes are unchanged.
-      mc_rtc::gui::Button("Start episode",
-                          [this]()
-                          {
-                            startEpisode();
-                            if(requestedState_ == "Initial")
-                            {
-                              requestState("Compliant");
-                            }
-                            else if(requestedState_ == "Align")
-                            {
-                              // An episode is the people's: the plate is handed back.
-                              requestState("Compliant");
-                            }
-                            else if(requestedState_ == "Deinsert")
-                            {
-                              mc_rtc::log::warning("[CollabPegInHoleController] Episode started during "
-                                                   "the de-insert lift: press Go to Compliant after it.");
-                            }
-                          }),
+      mc_rtc::gui::Button("Start episode", [this]() { operatorStartEpisode(); }),
       mc_rtc::gui::Button("Success (stop)", [this]() { finishEpisode("success"); }),
       mc_rtc::gui::Button("Failure (stop)", [this]() { finishEpisode("failure"); }),
       mc_rtc::gui::Label("Episode id", [this]() { return std::to_string(episodeId_); }),
@@ -3399,6 +3501,21 @@ void CollabPegInHoleController::addGui()
 
   // The cue session (see CueProtocol): its own tab, since the Episode tab only needs one line of it.
   cues_.addGui(*gui(), {"Collab", "Cues"});
+
+  gui()->addElement(
+      {"Collab", "Game pad"},
+      mc_rtc::gui::Checkbox(
+          "Use the game pad", [this]() { return gamepadEnabled_; }, [this]() { gamepadEnabled_ = !gamepadEnabled_; }),
+      mc_rtc::gui::Label("Status",
+                         [this]()
+                         {
+                           if(!gamepadEnabled_) { return std::string("off"); }
+                           if(underSim_ && !gamepadInSim_) { return std::string("off in simulation (gamepad.in_sim)"); }
+                           return gamepad_.connected() ? "connected: " + gamepad_.name()
+                                                       : "not found at " + gamepad_.device() + " (retrying)";
+                         }),
+      mc_rtc::gui::Label("Last press", [this]() { return gamepadLast_; }),
+      mc_rtc::gui::Label("Buttons", []() { return std::string(gamepadHelp); }));
 }
 
 void CollabPegInHoleController::addLog()
@@ -3462,6 +3579,7 @@ void CollabPegInHoleController::addLog()
   logger().addLogEntry("collab_collection_seat", this, [this]() -> const Eigen::Vector3d & { return collectionSeat_; });
   logger().addLogEntry("collab_start_offset", this, [this]() -> Eigen::VectorXd { return Eigen::VectorXd(startOffset_); });
   cues_.addLogEntries(logger());
+  logger().addLogEntry("collab_gamepad_action", this, [this]() { return gamepadAction_; });
   // --- Fixture alignment ---
   logger().addLogEntry("collab_align_offset", this, [this]() -> Eigen::VectorXd { return Eigen::VectorXd(alignOffset()); });
   logger().addLogEntry("collab_align_target", this, [this]() -> sva::PTransformd { return alignHoverPose(); });
