@@ -33,7 +33,35 @@ jobs:
         # Homebrew filters the runner environment when building this formula.
         formula="$(brew --repository mc-rtc/mc-rtc)/Formula/eigen-quadprog.rb"
         sed -i '' 's/-DINSTALL_DOCUMENTATION:BOOL=OFF/-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DINSTALL_DOCUMENTATION:BOOL=OFF/' "$formula"
+        data_formula="$(brew --repository mc-rtc/mc-rtc)/Formula/mc_rtc_data.rb"
+        sed -i '' 's/\*std_cmake_args/"-DCMAKE_POLICY_VERSION_MINIMUM=3.5", *std_cmake_args/' "$data_formula"
         echo "HOMEBREW_NO_AUTO_UPDATE=1" >> "$GITHUB_ENV"
+    - name: Check out mc-rtc ports for local Fortran builds
+      if: runner.os == 'Windows'
+      uses: actions/checkout@v4
+      with:
+        repository: mc-rtc/vcpkg-registry
+        ref: f7a26982336e014d3145ac24c42aa89ba81363b7
+        path: _deps/registry
+        persist-credentials: false
+        sparse-checkout: |
+          ports/eigen-qld
+          ports/eigen-quadprog
+    - name: Use runner gfortran instead of retired MSYS2 archives
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        bin=$(cygpath -m "$(dirname "$(command -v gfortran.exe)")")
+        test -x "$bin/gfortran.exe"
+        for port in eigen-qld eigen-quadprog; do
+          file="_deps/registry/ports/$port/portfile.cmake"
+          grep -q '^vcpkg_download_distfile' "$file"
+          sed -i '1,/^vcpkg_download_distfile/{ /^vcpkg_download_distfile/!d; }' "$file"
+          sed -i "1i set(MINGW_BIN \"$bin\")" "$file"
+          # CMake 4 requires a minimum version in the nested Fortran project.
+          sed -i '/^vcpkg_add_to_path/i file(GLOB nested "${SOURCE_PATH}/src/*_fortran/CMakeLists.txt")\nfile(READ "${nested}" source)\nfile(WRITE "${nested}" "cmake_minimum_required(VERSION 3.10)\\n${source}")' "$file"
+        done
+        echo "VCPKG_OVERLAY_PORTS=$(cygpath -m "$PWD/_deps/registry/ports")" >> "$GITHUB_ENV"
     - name: Install dependencies
       uses: jrl-umi3218/github-actions/install-dependencies@master
       with:
@@ -56,6 +84,16 @@ jobs:
             - repo: mc-rtc/vcpkg-registry
               packages: [ spacevecalg, rbdyn, eigen-qld, sch-core, tasks, mc-rbdyn-urdf, mc-rtc-data, eigen-quadprog, state-observation, hpp-spline, mc-rtc, ndcurves, tvm ]
     # The second-order damper needs the forked Tasks and TVM APIs.
+    - name: Expose legacy sch-core header paths
+      if: runner.os == 'Linux'
+      run: |
+        if [[ ! -f /usr/include/sch-core/S_Object.h ]]; then
+          compat="$RUNNER_TEMP/sch-compat"
+          mkdir -p "$compat/sch-core"
+          find /usr/include/sch -type f \( -name '*.h' -o -name '*.hxx' \) -exec ln -s -t "$compat/sch-core" {} +
+          test -f "$compat/sch-core/S_Object.h"
+          echo "CPLUS_INCLUDE_PATH=$compat${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}" >> "$GITHUB_ENV"
+        fi
     - name: Check out Tasks
       if: runner.os == 'Linux'
       uses: actions/checkout@v4
