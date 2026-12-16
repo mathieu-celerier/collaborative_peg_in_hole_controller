@@ -62,7 +62,7 @@ jobs:
           sed -i '/^vcpkg_add_to_path/i file(GLOB nested "${SOURCE_PATH}/src/*_fortran/CMakeLists.txt")\nfile(READ "${nested}" source)\nfile(WRITE "${nested}" "cmake_minimum_required(VERSION 3.10)\\n${source}")' "$file"
         done
         # TVM 0.9.2 relies on a transitive assert declaration missing on MSVC.
-        sed -i '/^vcpkg_configure_cmake/i vcpkg_replace_string("${SOURCE_PATH}/include/tvm/Range.h" "#pragma once" "#pragma once\\n#include <cassert>")' _deps/registry/ports/tvm/portfile.cmake
+        sed -i '/^vcpkg_configure_cmake/i vcpkg_replace_string("${SOURCE_PATH}/include/tvm/Range.h" "#pragma once" "#pragma once\\n#include <cassert>")\nvcpkg_replace_string("${SOURCE_PATH}/src/utils/memoryChecks.cpp" "#include <stack>" "#include <stack>\\n#include <cassert>")' _deps/registry/ports/tvm/portfile.cmake
         echo "VCPKG_OVERLAY_PORTS=$(cygpath -m "$PWD/_deps/registry/ports")" >> "$GITHUB_ENV"
     - name: Install dependencies
       uses: jrl-umi3218/github-actions/install-dependencies@master
