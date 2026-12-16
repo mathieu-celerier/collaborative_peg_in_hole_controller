@@ -21,7 +21,7 @@ jobs:
         compiler: [gcc]
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
       with:
         submodules: recursive
     - name: Trust mc-rtc Homebrew tap
@@ -29,14 +29,18 @@ jobs:
       run: |
         brew tap mc-rtc/mc-rtc
         brew trust mc-rtc/mc-rtc
-        echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> $GITHUB_ENV
+        echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
+        # Homebrew filters the runner environment when building this formula.
+        formula="$(brew --repository mc-rtc/mc-rtc)/Formula/eigen-quadprog.rb"
+        sed -i '' 's/-DINSTALL_DOCUMENTATION:BOOL=OFF/-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DINSTALL_DOCUMENTATION:BOOL=OFF/' "$formula"
+        echo "HOMEBREW_NO_AUTO_UPDATE=1" >> "$GITHUB_ENV"
     - name: Install dependencies
       uses: jrl-umi3218/github-actions/install-dependencies@master
       with:
         compiler: ${{ matrix.compiler }}
         build-type: ${{ matrix.build-type }}
         ubuntu: |
-          apt: libmc-rtc-dev
+          apt: libmc-rtc-dev libgeos++-dev libgeos++-inline-dev libltdl-dev libtinyxml2-dev libnanomsg-dev libnotify-dev libyaml-cpp-dev libspdlog-dev libboost-all-dev
           apt-mirrors:
             mc-rtc:
               cloudsmith: mc-rtc/head
@@ -51,6 +55,55 @@ jobs:
             registries:
             - repo: mc-rtc/vcpkg-registry
               packages: [ spacevecalg, rbdyn, eigen-qld, sch-core, tasks, mc-rbdyn-urdf, mc-rtc-data, eigen-quadprog, state-observation, hpp-spline, mc-rtc, ndcurves, tvm ]
+    # The second-order damper needs the forked Tasks and TVM APIs.
+    - name: Check out Tasks
+      if: runner.os == 'Linux'
+      uses: actions/checkout@v4
+      with:
+        repository: mathieu-celerier/Tasks
+        ref: 652cf3c7796f7f9cffd9547b637a72e5659c3b46
+        path: _deps/Tasks
+        submodules: recursive
+        persist-credentials: false
+    - name: Check out TVM
+      if: runner.os == 'Linux'
+      uses: actions/checkout@v4
+      with:
+        repository: bastien-muraccioli/tvm
+        ref: 62aacd80d49a11e2d56dd3a7dcf712340f7f6b68
+        path: _deps/tvm
+        submodules: recursive
+        persist-credentials: false
+    - name: Install Tasks and TVM
+      if: runner.os == 'Linux'
+      run: |
+        cmake -S _deps/Tasks -B "$RUNNER_TEMP/Tasks" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DPYTHON_BINDING=OFF
+        cmake -S _deps/tvm -B "$RUNNER_TEMP/tvm" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+          -DTVM_WITH_ROBOT=OFF -DTVM_WITH_QLD=ON -DTVM_WITH_QUADPROG=ON -DTVM_WITH_LEXLS=ON
+        for dep in Tasks tvm; do
+          cmake --build "$RUNNER_TEMP/$dep" --parallel 2
+          sudo cmake --install "$RUNNER_TEMP/$dep"
+        done
+        sudo ldconfig
+    - name: Check out mc_rtc with compliant tasks
+      if: runner.os == 'Linux'
+      uses: actions/checkout@v4
+      with:
+        repository: mathieu-celerier/mc_rtc
+        ref: e96874ff366efc8f214426d07214ec4393dc0d41
+        path: _deps/mc_rtc
+        submodules: recursive
+        persist-credentials: false
+    - name: Build mc_rtc with compliant tasks
+      if: runner.os == 'Linux'
+      run: |
+        cmake -S _deps/mc_rtc -B "$RUNNER_TEMP/mc_rtc" \
+          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DPYTHON_BINDING=OFF \
+          -DBUILD_CONTROLLER_SAMPLES=OFF -DDISABLE_ROS=ON
+        cmake --build "$RUNNER_TEMP/mc_rtc" --parallel 2
+        sudo cmake --install "$RUNNER_TEMP/mc_rtc"
+        sudo ldconfig
+        echo "CMAKE_PREFIX_PATH=/usr/local:${CMAKE_PREFIX_PATH:-}" >> "$GITHUB_ENV"
     - name: Build and test
       uses: jrl-umi3218/github-actions/build-cmake-project@master
       with:
