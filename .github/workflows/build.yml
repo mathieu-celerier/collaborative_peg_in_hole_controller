@@ -30,11 +30,10 @@ jobs:
         brew tap mc-rtc/mc-rtc
         brew trust mc-rtc/mc-rtc
         echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
-        # Homebrew filters the runner environment when building this formula.
-        formula="$(brew --repository mc-rtc/mc-rtc)/Formula/eigen-quadprog.rb"
-        sed -i '' 's/-DINSTALL_DOCUMENTATION:BOOL=OFF/-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DINSTALL_DOCUMENTATION:BOOL=OFF/' "$formula"
-        data_formula="$(brew --repository mc-rtc/mc-rtc)/Formula/mc_rtc_data.rb"
-        sed -i '' 's/\*std_cmake_args/"-DCMAKE_POLICY_VERSION_MINIMUM=3.5", *std_cmake_args/' "$data_formula"
+        # Homebrew filters the runner environment. Pass the policy to CMake
+        # inside each formula from this tap, including transitive dependencies.
+        tap="$(brew --repository mc-rtc/mc-rtc)"
+        ruby -pi -e 'gsub(/\bstd_cmake_args\b/, %q{(std_cmake_args + ["-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])})' "$tap"/Formula/*.rb
         echo "HOMEBREW_NO_AUTO_UPDATE=1" >> "$GITHUB_ENV"
     - name: Check out mc-rtc ports for local Fortran builds
       if: runner.os == 'Windows'
@@ -47,6 +46,7 @@ jobs:
         sparse-checkout: |
           ports/eigen-qld
           ports/eigen-quadprog
+          ports/tvm
     - name: Use runner gfortran instead of retired MSYS2 archives
       if: runner.os == 'Windows'
       shell: bash
@@ -61,6 +61,8 @@ jobs:
           # CMake 4 requires a minimum version in the nested Fortran project.
           sed -i '/^vcpkg_add_to_path/i file(GLOB nested "${SOURCE_PATH}/src/*_fortran/CMakeLists.txt")\nfile(READ "${nested}" source)\nfile(WRITE "${nested}" "cmake_minimum_required(VERSION 3.10)\\n${source}")' "$file"
         done
+        # TVM 0.9.2 relies on a transitive assert declaration missing on MSVC.
+        sed -i '/^vcpkg_configure_cmake/i vcpkg_replace_string("${SOURCE_PATH}/include/tvm/Range.h" "#pragma once" "#pragma once\\n#include <cassert>")' _deps/registry/ports/tvm/portfile.cmake
         echo "VCPKG_OVERLAY_PORTS=$(cygpath -m "$PWD/_deps/registry/ports")" >> "$GITHUB_ENV"
     - name: Install dependencies
       uses: jrl-umi3218/github-actions/install-dependencies@master
@@ -142,8 +144,92 @@ jobs:
         sudo cmake --install "$RUNNER_TEMP/mc_rtc"
         sudo ldconfig
         echo "CMAKE_PREFIX_PATH=/usr/local:${CMAKE_PREFIX_PATH:-}" >> "$GITHUB_ENV"
+    - uses: ros-tooling/setup-ros@v0.7
+      if: runner.os == 'Linux'
+    - name: Install ROS description tools
+      if: runner.os == 'Linux'
+      run: sudo apt-get install -y ros-humble-xacro ros-humble-rclcpp ros-humble-ament-index-cpp ros-humble-ament-cmake ros-humble-ament-cmake-python
+    - uses: actions/checkout@v4
+      if: runner.os == 'Linux'
+      with:
+        repository: Kinovarobotics/ros2_kortex
+        ref: 63944dee465d836ea714a114ea3657dfa1617d95
+        path: _deps/ros_kortex
+        sparse-checkout: kortex_description
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: runner.os == 'Linux'
+      with:
+        repository: macmacal/robotiq_hande_description
+        ref: 5ae8b97068f8a1136d37dd476b72bafc2b1cdfb0
+        path: _deps/robotiq_hande_description
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: runner.os == 'Linux'
+      with:
+        repository: PickNikRobotics/ros2_robotiq_gripper
+        ref: 5cede13bf15d66c016931e9b1da559599c982f9e
+        path: _deps/ros2_robotiq_gripper
+        sparse-checkout: robotiq_description
+        persist-credentials: false
+    - name: Register description data for CMake and xacro
+      if: runner.os == 'Linux'
+      run: |
+        source /opt/ros/humble/setup.bash
+        prefix="$RUNNER_TEMP/descriptions"
+        for pkg in ros2_robotiq_gripper/robotiq_description ros_kortex/kortex_description robotiq_hande_description; do
+          build="$RUNNER_TEMP/build-${pkg##*/}"
+          cmake -S "_deps/$pkg" -B "$build" -DCMAKE_INSTALL_PREFIX="$prefix" -DBUILD_TESTING=OFF
+          cmake --build "$build" --target install
+        done
+        echo "CMAKE_PREFIX_PATH=/usr/local:$prefix" >> "$GITHUB_ENV"
+        echo "AMENT_PREFIX_PATH=$prefix:$AMENT_PREFIX_PATH" >> "$GITHUB_ENV"
+        echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+        echo "/opt/ros/humble/bin" >> "$GITHUB_PATH"
+    - uses: actions/checkout@v4
+      if: runner.os == 'Linux'
+      with:
+        repository: jrl-umi3218/mc_rtc_ros_compat
+        ref: be27afd588ff8c5c8d7435f96f072952485a07a0
+        path: _deps/mc_rtc_ros_compat
+        persist-credentials: false
+    - name: Enable ROS package URI resolution in the loader
+      if: runner.os == 'Linux'
+      run: |
+        source /opt/ros/humble/setup.bash
+        prefix="$RUNNER_TEMP/ros-compat"
+        cmake -S _deps/mc_rtc_ros_compat -B "$prefix/build" -DCMAKE_INSTALL_PREFIX="$prefix" \
+          -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+        cmake --build "$prefix/build" --target install
+        ldd "$prefix/lib/libmc_rtc_ros_compat.so" | grep libament_index_cpp
+        echo "LD_LIBRARY_PATH=$prefix/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+    - name: Check out the robot module used by the controller test
+      if: runner.os == 'Linux'
+      uses: actions/checkout@v4
+      with:
+        repository: mathieu-celerier/mc_kinova
+        ref: 63bc0b3f8221cd8ec671b0ddf242ad50cbf24bce
+        path: _deps/mc_kinova
+        persist-credentials: false
+    - name: Install KinovaBotaPegPlate with its Gen0 sensor description
+      if: runner.os == 'Linux'
+      run: |
+        rev=8674950f096deb0ea2fcb119cad16e637bd03bee
+        curl -fsSL --retry 3 "https://gitlab.com/botasys/drivers/bota_driver_ros2/-/archive/$rev/bota_driver_ros2-$rev.tar.gz" -o bota.tar.gz
+        echo "c072724fa83978268c49af31e1648b6b8bf17379cdf7349c9f35f928c8f3e654  bota.tar.gz" | sha256sum -c -
+        prefix="$RUNNER_TEMP/descriptions"
+        data="$prefix/share/bota_driver"
+        mkdir -p "$data/cmake"
+        tar -xzf bota.tar.gz --strip-components=1 -C "$data" "bota_driver_ros2-$rev/urdf" "bota_driver_ros2-$rev/meshes"
+        touch "$prefix/share/ament_index/resource_index/packages/bota_driver"
+        printf 'set(bota_driver_INSTALL_PREFIX "%s")\n' "$data" > "$data/cmake/bota_driverConfig.cmake"
+        cmake -S _deps/mc_kinova -B "$RUNNER_TEMP/kinova" -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_rclcpp=ON
+        cmake --build "$RUNNER_TEMP/kinova" --parallel 2
+        sudo cmake --install "$RUNNER_TEMP/kinova"
+        sudo ldconfig
     - name: Build and test
       uses: jrl-umi3218/github-actions/build-cmake-project@master
       with:
+        linux-options: -DCMAKE_DISABLE_FIND_PACKAGE_rclcpp=ON
         compiler: ${{ matrix.compiler }}
         build-type: ${{ matrix.build-type }}
