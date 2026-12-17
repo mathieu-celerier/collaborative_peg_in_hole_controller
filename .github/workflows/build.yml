@@ -77,11 +77,14 @@ jobs:
           dir="_deps/registry/ports/$port"
           cat > "$dir/compat.cmake" <<'CMAKE'
         file(GLOB_RECURSE sources "${SOURCE_PATH}/src/*.cpp" "${SOURCE_PATH}/include/*.h")
+        list(APPEND sources "${SOURCE_PATH}/src/CMakeLists.txt")
         foreach(source IN LISTS sources)
           file(READ "${source}" original)
           string(REPLACE "bfs::is_regular(" "bfs::is_regular_file(" updated "${original}")
           string(REPLACE "bfs::extension(p)" "p.extension().string()" updated "${updated}")
           string(REPLACE "FormatContext & ctx) ->" "FormatContext & ctx) const ->" updated "${updated}")
+          # Match fmt to avoid conflicting MSVC charset switches (D8016).
+          string(REPLACE "/source-charset:utf-8" "/utf-8" updated "${updated}")
           if(updated MATCHES "assert *[(]" AND NOT updated MATCHES "#include <cassert>")
             string(PREPEND updated "#include <cassert>\n")
           endif()
