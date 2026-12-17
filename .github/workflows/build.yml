@@ -86,6 +86,7 @@ jobs:
           string(REPLACE "FormatContext & ctx) ->" "FormatContext & ctx) const ->" updated "${updated}")
           # Match fmt to avoid conflicting MSVC charset switches (D8016).
           string(REPLACE "/source-charset:utf-8" "/utf-8" updated "${updated}")
+          string(REPLACE "#if not EIGEN_VERSION_AT_LEAST(" "#if !EIGEN_VERSION_AT_LEAST(" updated "${updated}")
           if(updated MATCHES "assert *[(]" AND NOT updated MATCHES "#include <cassert>")
             string(PREPEND updated "#include <cassert>\n")
           endif()
