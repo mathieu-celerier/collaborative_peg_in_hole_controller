@@ -35,6 +35,7 @@ jobs:
         tap="$(brew --repository mc-rtc/mc-rtc)"
         ruby -pi -e 'gsub(/\bstd_cmake_args\b/, %q{(std_cmake_args + ["-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])})' "$tap"/Formula/*.rb
         ruby -pi -e 'sub(/def install$/, %q{def install} + "\n    " + %q{ENV.append "CXXFLAGS", "-include cassert"})' "$tap/Formula/rbdyn.rb" "$tap/Formula/tvm.rb" "$tap/Formula/tasks.rb" "$tap/Formula/mc_rtc.rb"
+        ruby -pi -e 'sub(/def install$/, %q{def install} + "\n    " + %q{inreplace %w[src/mc_rtc/FlatLog.cpp src/mc_rtc/iterate_binary_log.cpp], "bfs::is_regular(", "bfs::is_regular_file("})' "$tap/Formula/mc_rtc.rb"
         echo "HOMEBREW_NO_AUTO_UPDATE=1" >> "$GITHUB_ENV"
     - name: Check out mc-rtc ports for local Fortran builds
       if: runner.os == 'Windows'
@@ -50,6 +51,7 @@ jobs:
           ports/tvm
           ports/rbdyn
           ports/tasks
+          ports/mc-rtc
     - name: Use runner gfortran instead of retired MSYS2 archives
       if: runner.os == 'Windows'
       shell: bash
@@ -66,11 +68,23 @@ jobs:
         done
         # TVM 0.9.2 relies on a transitive assert declaration missing on MSVC.
         sed -i '/^vcpkg_configure_cmake/i vcpkg_replace_string("${SOURCE_PATH}/include/tvm/Range.h" "#pragma once" "#pragma once\\n#include <cassert>")\nvcpkg_replace_string("${SOURCE_PATH}/src/utils/memoryChecks.cpp" "#include <stack>" "#include <stack>\\n#include <cassert>")' _deps/registry/ports/tvm/portfile.cmake
-        # RBDyn 1.8.2 assumes assert is declared by another header.
-        for item in rbdyn:src/RBDyn/Jacobian.cpp rbdyn:src/RBDyn/IS.cpp tasks:src/QPTasks.cpp; do
-          port="${item%%:*}"
-          source="${item#*:}"
-          sed -i '/^vcpkg_configure_cmake/i file(READ "${SOURCE_PATH}/'"$source"'" contents)\nfile(WRITE "${SOURCE_PATH}/'"$source"'" "#include <cassert>\\n${contents}")' "_deps/registry/ports/$port/portfile.cmake"
+        # Older releases rely on transitive cassert includes and Boost's retired is_regular alias.
+        for port in rbdyn tasks mc-rtc; do
+          dir="_deps/registry/ports/$port"
+          cat > "$dir/compat.cmake" <<'CMAKE'
+        file(GLOB_RECURSE sources "${SOURCE_PATH}/src/*.cpp")
+        foreach(source IN LISTS sources)
+          file(READ "${source}" original)
+          string(REPLACE "bfs::is_regular(" "bfs::is_regular_file(" updated "${original}")
+          if(updated MATCHES "assert *[(]" AND NOT updated MATCHES "#include <cassert>")
+            string(PREPEND updated "#include <cassert>\n")
+          endif()
+          if(NOT updated STREQUAL original)
+            file(WRITE "${source}" "${updated}")
+          endif()
+        endforeach()
+        CMAKE
+          sed -i '/^vcpkg_configure_cmake/i include("${CMAKE_CURRENT_LIST_DIR}/compat.cmake")' "$dir/portfile.cmake"
         done
         echo "VCPKG_OVERLAY_PORTS=$(cygpath -m "$PWD/_deps/registry/ports")" >> "$GITHUB_ENV"
     - name: Install dependencies
