@@ -36,6 +36,7 @@ jobs:
         ruby -pi -e 'gsub(/\bstd_cmake_args\b/, %q{(std_cmake_args + ["-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])})' "$tap"/Formula/*.rb
         ruby -pi -e 'sub(/def install$/, %q{def install} + "\n    " + %q{ENV.append "CXXFLAGS", "-include cassert"})' "$tap/Formula/rbdyn.rb" "$tap/Formula/tvm.rb" "$tap/Formula/tasks.rb" "$tap/Formula/mc_rtc.rb"
         ruby -pi -e 'sub(/def install$/, %q{def install} + "\n    " + %q{inreplace %w[src/mc_rtc/FlatLog.cpp src/mc_rtc/iterate_binary_log.cpp], "bfs::is_regular(", "bfs::is_regular_file("})' "$tap/Formula/mc_rtc.rb"
+        ruby -pi -e 'sub(/def install$/, %q{def install} + "\n    " + %q{inreplace %w[src/mc_rtc/loader.in.cpp src/mc_rbdyn/RobotLoader.cpp], "bfs::extension(p)", "p.extension().string()"})' "$tap/Formula/mc_rtc.rb"
         echo "HOMEBREW_NO_AUTO_UPDATE=1" >> "$GITHUB_ENV"
     - name: Check out mc-rtc ports for local Fortran builds
       if: runner.os == 'Windows'
@@ -76,6 +77,7 @@ jobs:
         foreach(source IN LISTS sources)
           file(READ "${source}" original)
           string(REPLACE "bfs::is_regular(" "bfs::is_regular_file(" updated "${original}")
+          string(REPLACE "bfs::extension(p)" "p.extension().string()" updated "${updated}")
           if(updated MATCHES "assert *[(]" AND NOT updated MATCHES "#include <cassert>")
             string(PREPEND updated "#include <cassert>\n")
           endif()
