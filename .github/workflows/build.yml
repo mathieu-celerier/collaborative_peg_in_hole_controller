@@ -54,6 +54,7 @@ jobs:
           ports/rbdyn
           ports/tasks
           ports/mc-rtc
+          ports/spacevecalg
     - name: Use runner gfortran instead of retired MSYS2 archives
       if: runner.os == 'Windows'
       shell: bash
@@ -73,7 +74,7 @@ jobs:
         # Older releases rely on transitive cassert includes and Boost's retired is_regular alias.
         # Git for Windows checks the registry out with CRLF, breaking blank patch lines.
         sed -i 's/\r$//' _deps/registry/ports/mc-rtc/skip-doxygen-rb-generation.patch
-        for port in rbdyn tasks mc-rtc; do
+        for port in rbdyn tasks mc-rtc spacevecalg; do
           dir="_deps/registry/ports/$port"
           cat > "$dir/compat.cmake" <<'CMAKE'
         file(GLOB_RECURSE sources "${SOURCE_PATH}/src/*.cpp" "${SOURCE_PATH}/include/*.h")
