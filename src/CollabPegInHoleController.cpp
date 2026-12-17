@@ -19,6 +19,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 
@@ -86,6 +88,7 @@ CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm
     rconfig("ee_free_orientation_stiffness", eeFreeOrientationStiffness_);
     rconfig("ee_free_orientation_damping", eeFreeOrientationDamping_);
     rconfig("ee_orientation_compliant", eeOrientationCompliant_);
+    rconfig("ee_free_yaw", eeFreeYaw_);
     rconfig("ee_up_vector_enabled", eeUpVectorEnabled_);
     rconfig("ee_orientation_weight", eeOrientationWeight_);
     rconfig("ee_up_vector_stiffness", eeUpVectorStiffness_);
@@ -877,6 +880,8 @@ bool CollabPegInHoleController::run()
   // Before the tick counter moves, so the age is the one the logger records with this sample.
   cues_.tick(recording_, measuredToolPose().translation(), collectionSeat_, timeStep,
              std::max(episodeTick_ + 1, 0) * timeStep);
+  // The screens' "hands off" banner: whenever the arm moves the plate by itself.
+  cues_.robotStatus(deinserting_ ? "lifting" : homing_ ? "homing" : aligning_ ? "moving" : "");
 
   // After the policy, so the force it just applied -- the value the logger records for this
   // tick -- is what enters slot t of the ring. Unconditional, like the partner context, so the
@@ -901,10 +906,48 @@ bool CollabPegInHoleController::run()
 void CollabPegInHoleController::reset(const mc_control::ControllerResetData & reset_data)
 {
   mc_control::fsm::Controller::reset(reset_data);
+  redirectLog();
   // The same probe as applySimForceSensorCalibration(): only mc_mujoco registers it.
   underSim_ = datastore().has(robot().name() + "::SetPDGains");
   applySimForceSensorCalibration();
   requestState("Initial");
+}
+
+void CollabPegInHoleController::redirectLog()
+{
+  namespace fs = std::filesystem;
+  if(logRedirected_ || !config().has("log_directory")) { return; }
+  logRedirected_ = true;
+  std::string dir = config()("log_directory");
+  if(dir.empty()) { return; }
+  if(dir[0] == '~')
+  {
+    const char * home = std::getenv("HOME");
+    dir = std::string(home ? home : "") + dir.substr(1);
+  }
+  const std::string old = logger().path();
+  // An empty path: the global configuration has logging off. Leave it off.
+  if(old.empty()) { return; }
+  const auto t = std::time(nullptr);
+  char day[16];
+  std::strftime(day, sizeof(day), "%Y-%m-%d", std::localtime(&t));
+  const fs::path target = fs::path(dir) / day;
+  std::error_code ec;
+  fs::create_directories(target, ec);
+  if(ec)
+  {
+    mc_rtc::log::error("[{}] cannot create log folder {} ({}): logging stays in {}", name_, target.string(),
+                       ec.message(), old);
+    return;
+  }
+  const std::string policy = config()("log_policy", std::string("threaded"));
+  logger().setup(policy == "threaded" ? mc_rtc::Logger::Policy::THREADED : mc_rtc::Logger::Policy::NON_THREADED,
+                 target.string(), config()("log_template", std::string("mc-control")));
+  // resume: re-announce every entry already added, as MCGlobalController::refreshLog() does.
+  logger().start(name_, timeStep, true);
+  mc_rtc::log::success("[{}] logging to {} (kept out of {})", name_, logger().path(), fs::path(old).parent_path().string());
+  // setup() closed the old file; it holds the header and at most a few ticks.
+  if(fs::is_regular_file(old, ec) && fs::file_size(old, ec) < (1u << 20)) { fs::remove(old, ec); }
 }
 
 void CollabPegInHoleController::applySimForceSensorCalibration()
@@ -1189,6 +1232,7 @@ void CollabPegInHoleController::switchToCompliantState()
   currentEEStiffness_ = eeHoldStiffness_;
   currentEEDamping_ = eeHoldDamping_;
   currentEEOrientationStiffness_ = eeHoldStiffness_;
+  currentEEYawStiffness_ = eeHoldStiffness_;
   currentEEOrientationDamping_ = eeHoldDamping_;
   holdEndEffector();
 
@@ -1285,6 +1329,7 @@ void CollabPegInHoleController::updateDeinsert()
       Eigen::Vector3d(deinsertLateralStiffness_, deinsertLateralStiffness_, currentEEStiffness_),
       Eigen::Vector3d(deinsertLateralDamping_, deinsertLateralDamping_, currentEEDamping_));
   compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+  currentEEYawStiffness_ = currentEEOrientationStiffness_; // these states hold the yaw too
 
   // Vertical only: a sideways force is what the plate is now free to move away from, and pegs that
   // bind pull straight down on the plate (they are downstream of the sensor).
@@ -1601,6 +1646,7 @@ void CollabPegInHoleController::updateAlign()
     compEETask->positionTask->setGains(currentEEStiffness_, currentEEDamping_);
   }
   compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+  currentEEYawStiffness_ = currentEEOrientationStiffness_; // these states hold the yaw too
 
   if(!aligning_)
   {
@@ -1732,6 +1778,7 @@ void CollabPegInHoleController::holdEndEffector()
   compEETask->orientationTask->weight(eeUpVectorEnabled_ && eeOrientationWeight_ >= 0.0 ? eeOrientationWeight_
                                                                                         : eeTaskWeight_);
   compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+  currentEEYawStiffness_ = currentEEOrientationStiffness_; // these states hold the yaw too
   applyEECompliance(false);
 }
 
@@ -1767,6 +1814,10 @@ void CollabPegInHoleController::applyEECompliance(bool free)
     if(eeOrientationCompliant_)
     {
       gamma.head<3>().setOnes();
+    }
+    else if(eeFreeYaw_)
+    {
+      gamma(2) = 1.0; // world z: the yaw alone
     }
   }
   compEETask->setComplianceVector(gamma);
@@ -1968,8 +2019,39 @@ void CollabPegInHoleController::updateDualCompliance()
   currentEEDamping_ = ga * currentEEDamping_ + (1.0 - ga) * targetDamping;
   currentEEOrientationStiffness_ = ga * currentEEOrientationStiffness_ + (1.0 - ga) * targetOrientationStiffness;
   currentEEOrientationDamping_ = ga * currentEEOrientationDamping_ + (1.0 - ga) * targetOrientationDamping;
+  const double targetYawStiffness = dualFree_ && eeFreeYaw_ ? 0.0 : targetOrientationStiffness;
+  currentEEYawStiffness_ = ga * currentEEYawStiffness_ + (1.0 - ga) * targetYawStiffness;
   compEETask->positionTask->setGains(currentEEStiffness_, currentEEDamping_);
-  compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+  setEEOrientationGains();
+}
+
+void CollabPegInHoleController::setEEOrientationGains()
+{
+  if(!eeFreeYaw_ && std::abs(currentEEYawStiffness_ - currentEEOrientationStiffness_) < 1e-9)
+  {
+    compEETask->orientationTask->setGains(currentEEOrientationStiffness_, currentEEOrientationDamping_);
+    return;
+  }
+  const double k = currentEEOrientationStiffness_;
+  compEETask->orientationTask->setGains(Eigen::Vector3d(k, k, currentEEYawStiffness_),
+                                        Eigen::Vector3d::Constant(currentEEOrientationDamping_));
+}
+
+double CollabPegInHoleController::toolYawDeg() const
+{
+  // sva rotations map world to body: the tool x axis in the world is the first row.
+  const Eigen::Matrix3d E = measuredToolPose().rotation();
+  return std::atan2(E(0, 1), E(0, 0)) * 180.0 / M_PI;
+}
+
+void CollabPegInHoleController::followYawWithTarget()
+{
+  const Eigen::Matrix3d target = compEETask->orientationTask->orientation();
+  const double targetYaw = std::atan2(target(0, 1), target(0, 0));
+  const double yaw = toolYawDeg() * M_PI / 180.0;
+  // E_new = E_target * Rz(targetYaw - yaw): the target turned about world z by (yaw - targetYaw).
+  compEETask->orientationTask->orientation(target
+                                           * Eigen::AngleAxisd(targetYaw - yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix());
 }
 
 void CollabPegInHoleController::relatchEETarget()
@@ -1979,6 +2061,10 @@ void CollabPegInHoleController::relatchEETarget()
   if(eeFreeOrientationStiffness_ > 0.0)
   {
     compEETask->positionTask->reset();
+    if(eeFreeYaw_ && dualFree_)
+    {
+      followYawWithTarget();
+    }
   }
   else
   {
@@ -3281,6 +3367,17 @@ void CollabPegInHoleController::addGui()
                                               collectionSeatSetHere_ ? "set this session" : "from the config (set it)",
                                               1000.0 * d.z(), 1000.0 * d.head<2>().norm());
                          }),
+      // For measuring the fixture: seat the plate on another row and read the pitch (distance) and
+      // collection.cues.peg_grid.row_direction_deg (angle) off this line.
+      mc_rtc::gui::Label("Tool - seat (to measure the grid)",
+                         [this]()
+                         {
+                           if(!haveCollectionSeat_) { return std::string("no seat yet"); }
+                           const Eigen::Vector3d d = measuredToolPose().translation() - collectionSeat_;
+                           return fmt::format("dx {:+.1f}, dy {:+.1f} mm: {:.1f} mm at {:+.1f} deg; heading {:+.1f} deg",
+                                              1000.0 * d.x(), 1000.0 * d.y(), 1000.0 * d.head<2>().norm(),
+                                              std::atan2(d.y(), d.x()) * 180.0 / M_PI, toolYawDeg());
+                         }),
       mc_rtc::gui::Label("Start offset from home [mm]",
                          [this]()
                          {
@@ -3421,6 +3518,18 @@ void CollabPegInHoleController::addGui()
 
   gui()->addElement(
       {"Collab", "Compliance"},
+      mc_rtc::gui::Checkbox(
+          "Free the plate's yaw (turn it by hand while free)", [this]() { return eeFreeYaw_; },
+          [this]()
+          {
+            eeFreeYaw_ = !eeFreeYaw_;
+            if(requestedState_ == "Compliant" && eeInSolver_)
+            {
+              applyEECompliance(dualFree_);
+            }
+            mc_rtc::log::info("[CollabPegInHoleController] Plate yaw {}", eeFreeYaw_ ? "free while free" : "held");
+          }),
+      mc_rtc::gui::Label("Plate heading [deg]", [this]() { return fmt::format("{:+.1f}", toolYawDeg()); }),
       mc_rtc::gui::Checkbox(
           "Posture compliant", [this]() { return postureCompliance(); },
           [this]() { postureCompliance(!postureCompliance()); }),
@@ -3751,6 +3860,9 @@ void CollabPegInHoleController::addLog()
   logger().addLogEntry("collab_ee_orientation_stiffness", this,
                        [this]() -> double { return currentEEOrientationStiffness_; });
   logger().addLogEntry("collab_ee_orientation_compliant", this, [this]() -> bool { return eeOrientationCompliant_; });
+  logger().addLogEntry("collab_ee_free_yaw", this, [this]() -> bool { return eeFreeYaw_; });
+  logger().addLogEntry("collab_ee_yaw_stiffness", this, [this]() -> double { return currentEEYawStiffness_; });
+  logger().addLogEntry("collab_tool_yaw_deg", this, [this]() -> double { return toolYawDeg(); });
   logger().addLogEntry("collab_tau_correction", this, [this]() -> bool { return jointTorqueCorrection_; });
   logger().addLogEntry("collab_residual_bias", this, [this]() -> const Eigen::VectorXd & { return residualBias_; });
   logger().addLogEntry("collab_residual_bias_updating", this, [this]() -> bool { return residualBiasUpdating_; });

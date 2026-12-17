@@ -109,6 +109,100 @@ int main()
     }
   }
 
+  // --- X-A / X-B: a conflict that resolves to one seat ---
+  {
+    CueProtocol cues;
+    cues.load(config(port, "blocks:\n  - {conditions: [X-A], repeats: 1}\n  - {conditions: [X-B], repeats: 1}\n"));
+    const Eigen::Vector3d seat0(0.5, 0.0, 0.1);
+    const double dt = 0.005;
+    for(int k = 0; k < 2; ++k)
+    {
+      const bool a = k == 0;
+      const auto t = cues.resolve(cues.schedule()[static_cast<size_t>(k)]);
+      CHECK(t.condition == (a ? CueProtocol::Condition::ResolveA : CueProtocol::Condition::ResolveB));
+      const Eigen::Vector3d target = seat0 + cues.seatOffsets()[static_cast<size_t>(t.target)];
+      const Eigen::Vector3d start = target + Eigen::Vector3d(0.0, -0.2, 0.1);
+      cues.startEpisode(10 + k, start, seat0);
+      CHECK(cues.forA() != cues.forB() && cues.forA() >= 0 && cues.forB() >= 0);
+      CHECK((a ? cues.forB() : cues.forA()) == t.target);
+      CHECK((a ? cues.forA() : cues.forB()) == t.other);
+      receiveLast(rx);
+      // 30 % of the way, moving AWAY from the target: progress counts the distance moved.
+      cues.tick(true, start + Eigen::Vector3d(0.0, -0.06, 0.0), seat0, dt, 1.5);
+      CHECK(!cues.switched());
+      cues.tick(true, start + Eigen::Vector3d(0.0, -0.081, 0.0), seat0, dt, 1.6);
+      CHECK(cues.switched() && cues.forA() == t.target && cues.forB() == t.target);
+      CHECK(receiveLast(rx).find("\"event\":\"switch\"") != std::string::npos);
+      cues.stopEpisode();
+    }
+  }
+  // A stalled X-B still resolves after resolve_max_age.
+  {
+    CueProtocol cues;
+    cues.load(config(port, "resolve_max_age: 4.0\nblocks:\n  - {conditions: [X-B], repeats: 1}\n"));
+    const Eigen::Vector3d seat0(0.5, 0.0, 0.1);
+    const auto t = cues.resolve(cues.schedule()[0]);
+    const Eigen::Vector3d start = seat0 + cues.seatOffsets()[static_cast<size_t>(t.target)] + Eigen::Vector3d(0.0, -0.2, 0.1);
+    cues.startEpisode(20, start, seat0);
+    cues.tick(true, start, seat0, 0.005, 3.9);
+    CHECK(!cues.switched());
+    cues.tick(true, start, seat0, 0.005, 4.0);
+    CHECK(cues.switched() && cues.forB() == t.target && cues.forA() == t.target);
+    cues.stopEpisode();
+  }
+
+  // --- Z-A / Z-B: a shared target behind a keep-out zone only one of them sees ---
+  {
+    CueProtocol cues;
+    cues.load(config(port, "zone_radius: 0.05\nzone_near: 0.03\nzone_hold: [1.0, 1.0]\nzone_max_age: 8.0\n"
+                           "blocks:\n  - {conditions: [Z-A], repeats: 1}\n  - {conditions: [Z-B], repeats: 1}\n"));
+    const Eigen::Vector3d seat0(0.5, 0.0, 0.1);
+    const double dt = 0.005;
+    for(int k = 0; k < 2; ++k)
+    {
+      const auto t = cues.resolve(cues.schedule()[static_cast<size_t>(k)]);
+      CHECK(t.condition == (k == 0 ? C::ZoneA : C::ZoneB));
+      const Eigen::Vector3d target = seat0 + cues.seatOffsets()[static_cast<size_t>(t.target)];
+      const Eigen::Vector3d start = target + Eigen::Vector3d(-0.3, 0.0, 0.1);
+      cues.startEpisode(30 + k, start, seat0);
+      // Both see the target; the zone is on.
+      CHECK(cues.forA() == t.target && cues.forB() == t.target && cues.zoneActive());
+      const std::string msg = receiveLast(rx);
+      CHECK(msg.find(std::string("\"zone_for\":\"") + (k == 0 ? "A" : "B") + "\"") != std::string::npos);
+      CHECK(msg.find("\"zone_active\":true") != std::string::npos);
+      // Far from it: nothing happens.
+      cues.tick(true, target + Eigen::Vector3d(-0.2, 0.0, 0.0), seat0, dt, 1.0);
+      CHECK(cues.zoneActive() && !cues.zoneInside());
+      // Into the zone: counted, and the display is told.
+      cues.tick(true, target + Eigen::Vector3d(-0.04, 0.0, 0.0), seat0, dt, 2.0);
+      CHECK(cues.zoneInside() && cues.zoneEntries() == 1);
+      CHECK(receiveLast(rx).find("\"event\":\"zone_in\"") != std::string::npos);
+      // Back to the edge (inside zone_near): held there for the hold time, it lifts.
+      cues.tick(true, target + Eigen::Vector3d(-0.06, 0.0, 0.0), seat0, dt, 2.1);
+      CHECK(cues.zoneActive() && !cues.zoneInside());
+      cues.tick(true, target + Eigen::Vector3d(-0.06, 0.0, 0.0), seat0, dt, 2.9);
+      CHECK(cues.zoneActive());
+      cues.tick(true, target + Eigen::Vector3d(-0.06, 0.0, 0.0), seat0, dt, 3.0);
+      CHECK(!cues.zoneActive() && cues.forA() == t.target && cues.forB() == t.target);
+      CHECK(receiveLast(rx).find("\"event\":\"zone_off\"") != std::string::npos);
+      // Lifted: going in is no longer an entry.
+      cues.tick(true, target, seat0, dt, 3.5);
+      CHECK(!cues.zoneInside() && cues.zoneEntries() == 1);
+      cues.stopEpisode();
+    }
+    // Never brought to the edge: it lifts at zone_max_age.
+    CueProtocol late;
+    late.load(config(port, "zone_max_age: 5.0\nblocks:\n  - {conditions: [Z-B], repeats: 1}\n"));
+    const auto t = late.resolve(late.schedule()[0]);
+    const Eigen::Vector3d start = seat0 + late.seatOffsets()[static_cast<size_t>(t.target)] + Eigen::Vector3d(-0.3, 0.0, 0.1);
+    late.startEpisode(40, start, seat0);
+    late.tick(true, start, seat0, dt, 4.9);
+    CHECK(late.zoneActive());
+    late.tick(true, start, seat0, dt, 5.0);
+    CHECK(!late.zoneActive());
+    late.stopEpisode();
+  }
+
   // --- Screens per condition, the switch, redo, end of schedule ---
   {
     CueProtocol cues;
@@ -194,6 +288,16 @@ int main()
       cues.tick(false, seat0, seat0, dt, 0.0);
     }
     CHECK(receiveLast(rx).find("\"event\":\"heartbeat\"") != std::string::npos);
+
+    // The arm moving by itself: sent at once, once, and cleared.
+    cues.robotStatus("lifting");
+    std::string robot = receiveLast(rx);
+    CHECK(robot.find("\"event\":\"robot\"") != std::string::npos);
+    CHECK(robot.find("\"robot\":\"lifting\"") != std::string::npos);
+    cues.robotStatus("lifting");
+    CHECK(receiveLast(rx).empty());
+    cues.robotStatus("");
+    CHECK(receiveLast(rx).find("\"robot\":\"\"") != std::string::npos);
   }
 
   // --- The 3 x 2 peg grid: 3 straight seats, and 4 turned ones with `turned` ---

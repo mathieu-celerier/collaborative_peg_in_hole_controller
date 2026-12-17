@@ -164,7 +164,7 @@ VECTOR_METADATA = {
     "start_offset": "collab_start_offset",
     "collection_seat": "collab_collection_seat",
     # Asymmetric-cue sessions (CueProtocol): this episode's trial, [condition (0 C0, 1 G-A,
-    # 2 G-B, 3 S-B, 4 X), target seat, other seat, switch progress, trial (1-based)], all -1
+    # 2 G-B, 3 S-B, 4 X, 5 X-A, 6 X-B, 7 Z-A, 8 Z-B), target seat (X-A/X-B: where both end up), other seat, switch progress, trial (1-based)], all -1
     # without cues; and the seats as offsets from collection_seat, flattened [x0 y0 z0 x1 ...] m.
     "cue_plan": "collab_cue_plan",
     "cue_seat_offsets": "collab_cue_seat_offsets",
@@ -194,6 +194,9 @@ CUE_ENTRIES = {
     # Seats in use (the operator's choice): 0 straight, 1 turned, 2 both.
     "orientations": "collab_cue_orientations",
     "seq": "collab_cue_seq",
+    # Z-A/Z-B keep-out zone: [active, plate inside, entries so far, s inside so far, hold s]; zeros
+    # otherwise. Absent from logs before 2026-12-17.
+    "zone": "collab_cue_zone",
 }
 
 # Per sample, under measured/: the encoders' tool pose. In position control obs/tool_pose is the

@@ -652,6 +652,13 @@ private:
    * calls to exist. */
   void applySimForceSensorCalibration();
 
+  /** Move this controller's binary log out of mc_rtc's global LogDirectory (by default /tmp,
+   * which a reboot empties) into `log_directory`/<YYYY-MM-DD>/, if the configuration sets it.
+   * mc_rtc has no per-controller log folder and opens the log before reset(), so this re-opens
+   * it once, at the first reset, and deletes the empty file it left behind. */
+  void redirectLog();
+  bool logRedirected_ = false;
+
   /** Shape the estimator's external joint torques on the way into the solver: low-pass, then
    * saturate, on both robot() and realRobot(). Logged and recorded signals are read before this
    * runs, so it changes what the QP acts on and nothing else. */
@@ -932,6 +939,20 @@ private:
    * orientation is three constraints, and pinning all three at a posture where joints 1 and 3
    * are nearly parallel makes the QP report its constraints inconsistent. */
   bool eeOrientationCompliant_ = false;
+  /** `ee_free_yaw`: while the plate is free, let the people turn it about the vertical (for the
+   * cue protocol's turned seats) and keep roll and pitch as they are. The yaw axis gets the
+   * disturbance feed-forward the translation has and no stiffness (its damping stays); the
+   * roll/pitch spring (ee_free_orientation_stiffness) keeps its target, turned with the plate
+   * about world z every tick so it never pulls the yaw back. Holding again holds the new
+   * heading. World z is the yaw because the task's angular axes are the world's and the plate
+   * is level. Off by default; untried on the arm until 2026-12. */
+  bool eeFreeYaw_ = false;
+  double currentEEYawStiffness_ = 400.0; // ramped like currentEEOrientationStiffness_
+  void setEEOrientationGains();
+  /** Turn the orientation target about world z to the plate's measured heading. */
+  void followYawWithTarget();
+  /** The plate's heading [deg]: the tool x axis projected on the floor, from world x. */
+  double toolYawDeg() const;
   // The up-vector task. Off by default: every strength that actually holds the tilt takes the
   // QP with it, on an arm whose end-effector is ramped to zero stiffness while free. The
   // measurements are tabulated in etc/CollabPegInHoleController.in.yaml.

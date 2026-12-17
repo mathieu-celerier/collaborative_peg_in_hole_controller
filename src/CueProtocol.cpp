@@ -52,13 +52,22 @@ const char * CueProtocol::name(Condition c)
       return "S-B";
     case Condition::Conflict:
       return "X";
+    case Condition::ResolveA:
+      return "X-A";
+    case Condition::ResolveB:
+      return "X-B";
+    case Condition::ZoneA:
+      return "Z-A";
+    case Condition::ZoneB:
+      return "Z-B";
   }
   return "?";
 }
 
 bool CueProtocol::parse(const std::string & s, Condition & c)
 {
-  for(auto cand : {Condition::Control, Condition::GoalA, Condition::GoalB, Condition::SwitchB, Condition::Conflict})
+  for(auto cand : {Condition::Control, Condition::GoalA, Condition::GoalB, Condition::SwitchB, Condition::Conflict,
+                    Condition::ResolveA, Condition::ResolveB, Condition::ZoneA, Condition::ZoneB})
   {
     if(s == name(cand))
     {
@@ -79,7 +88,20 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
   config("max_run", maxRun_);
   config("switch_min_age", switchMinAge_);
   config("switch_min_distance", switchMinDistance_);
+  config("resolve_max_age", resolveMaxAge_);
   config("nearest_seat_radius", nearestSeatRadius_);
+  config("zone_radius", zoneRadius_);
+  config("zone_near", zoneNear_);
+  config("zone_max_age", zoneMaxAge_);
+  if(config.has("zone_hold"))
+  {
+    std::vector<double> range = config("zone_hold");
+    if(range.size() == 2)
+    {
+      zoneHoldMin_ = std::max(range[0], 0.0);
+      zoneHoldMax_ = std::max(range[1], zoneHoldMin_);
+    }
+  }
   if(config.has("switch_progress"))
   {
     std::vector<double> range = config("switch_progress");
@@ -134,7 +156,7 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
         if(!parse(n, c))
         {
           mc_rtc::log::error("[CueProtocol] Unknown condition '{}' in collection.cues.blocks[{}] (known: C0, G-A, "
-                             "G-B, S-B, X): cues disabled.",
+                             "G-B, S-B, X, X-A, X-B, Z-A, Z-B): cues disabled.",
                              n, i);
           enabled_ = false;
           blocks_.clear();
@@ -159,7 +181,7 @@ void CueProtocol::load(const mc_rtc::Configuration & config)
   {
     for(auto c : b.conditions)
     {
-      needsTwo = needsTwo || c != Condition::Control;
+      needsTwo = needsTwo || (c != Condition::Control && c != Condition::ZoneA && c != Condition::ZoneB);
     }
   }
   needsTwo_ = needsTwo;
@@ -192,7 +214,9 @@ bool CueProtocol::loadSeats(const mc_rtc::Configuration & config)
   if(config.has("peg_grid"))
   {
     auto g = config("peg_grid");
-    double pitch = 0.0, dirDeg = 0.0;
+    // Default 90: the rows side by side across the world y axis, so people facing along x (the
+    // display's default A=0, B=180) see the three positions left to right.
+    double pitch = 0.0, dirDeg = 90.0;
     int rows = 3, ref = 1;
     bool turned = false; // the earlier key: true means orientations "both"
     g("pitch", pitch);
@@ -327,6 +351,7 @@ void CueProtocol::buildSchedule()
       t.uTarget = u01(rng);
       t.uOther = u01(rng);
       t.switchProgress = switchProgressMin_ + (switchProgressMax_ - switchProgressMin_) * u01(rng);
+      t.zoneHold = zoneHoldMin_ + (zoneHoldMax_ - zoneHoldMin_) * u01(rng);
       schedule_.push_back(t);
     }
   }
@@ -421,6 +446,18 @@ std::string CueProtocol::describe(const Trial & t) const
                          seatName(t.other), 100.0 * t.switchProgress);
     case Condition::Conflict:
       return fmt::format("X, A sees {}, B sees {}", seatName(t.target), seatName(t.other));
+    case Condition::ResolveA:
+      return fmt::format("X-A, A sees {} then {} at {:.0f} % of the way, B sees {}", seatName(t.other),
+                         seatName(t.target), 100.0 * t.switchProgress, seatName(t.target));
+    case Condition::ResolveB:
+      return fmt::format("X-B, A sees {}, B sees {} then {} at {:.0f} % of the way", seatName(t.target),
+                         seatName(t.other), seatName(t.target), 100.0 * t.switchProgress);
+    case Condition::ZoneA:
+    case Condition::ZoneB:
+      return fmt::format("{}, {} (both see it), only {} sees a {:.0f} mm keep-out zone round it, lifting after "
+                         "{:.1f} s at its edge",
+                         name(t.condition), seatName(t.target), t.condition == Condition::ZoneA ? "A" : "B",
+                         1000.0 * zoneRadius_, t.zoneHold);
   }
   return "?";
 }
@@ -449,6 +486,10 @@ void CueProtocol::startEpisode(int episodeId, const Eigen::Vector3d & tool, cons
   episodeId_ = episodeId;
   testPattern_ = false;
   switched_ = false;
+  zoneActive_ = zoneInside_ = false;
+  zoneNearSince_ = -1.0;
+  zoneEntries_ = 0;
+  zoneInsideTime_ = 0.0;
   if(!enabled_)
   {
     inEpisode_ = false;
@@ -478,10 +519,21 @@ void CueProtocol::startEpisode(int episodeId, const Eigen::Vector3d & tool, cons
   trial_ = resolve(schedule_[static_cast<size_t>(trialIndex_)]);
   const Eigen::Vector3d target = seat0 + seatOffsets_[static_cast<size_t>(trial_.target)];
   startDistance_ = (tool - target).head<2>().norm();
+  startTool_ = tool;
+  {
+    Eigen::Vector3d d = tool - target;
+    d.z() = 0.0;
+    zoneApproach_ = d.norm() > 1e-6 ? Eigen::Vector3d(d.normalized()) : Eigen::Vector3d::UnitX();
+  }
   switch(trial_.condition)
   {
     case Condition::Control:
       forA_ = forB_ = trial_.target;
+      break;
+    case Condition::ZoneA:
+    case Condition::ZoneB:
+      forA_ = forB_ = trial_.target;
+      zoneActive_ = true;
       break;
     case Condition::GoalA:
       forA_ = trial_.target;
@@ -493,8 +545,13 @@ void CueProtocol::startEpisode(int episodeId, const Eigen::Vector3d & tool, cons
       forB_ = trial_.target;
       break;
     case Condition::Conflict:
+    case Condition::ResolveB:
       forA_ = trial_.target;
       forB_ = trial_.other;
+      break;
+    case Condition::ResolveA:
+      forA_ = trial_.other;
+      forB_ = trial_.target;
       break;
   }
   mc_rtc::log::info("[CueProtocol] Episode {}: trial {}/{}: {}", episodeId, trialIndex_ + 1, schedule_.size(),
@@ -506,6 +563,7 @@ void CueProtocol::stopEpisode()
 {
   const bool was = inEpisode_;
   inEpisode_ = false;
+  zoneActive_ = zoneInside_ = false;
   if(was || forA_ != ShowIdle || forB_ != ShowIdle)
   {
     forA_ = forB_ = ShowIdle;
@@ -531,6 +589,58 @@ void CueProtocol::tick(bool recording, const Eigen::Vector3d & tool, const Eigen
   if(!enabled_ && !testPattern_)
   {
     return;
+  }
+  const bool resolves = trial_.condition == Condition::ResolveA || trial_.condition == Condition::ResolveB;
+  if(recording && inEpisode_ && resolves && !switched_ && age >= switchMinAge_)
+  {
+    // The pair may head for either seat: progress is how far the plate has come from its start.
+    const double moved = (tool - startTool_).head<2>().norm();
+    const bool fire = age >= resolveMaxAge_
+                      || (startDistance_ < switchMinDistance_ ? age >= switchMinAge_ + 1.0
+                                                              : moved / startDistance_ >= trial_.switchProgress);
+    if(fire)
+    {
+      switched_ = true;
+      const bool a = trial_.condition == Condition::ResolveA;
+      (a ? forA_ : forB_) = trial_.target;
+      mc_rtc::log::info("[CueProtocol] Episode {}: {}'s target changed to {} ({:.0f} mm from the start, {:.1f} s): "
+                        "both now see it",
+                        episodeId_, a ? "A" : "B", seatName(trial_.target), 1000.0 * moved, age);
+      send("switch");
+    }
+  }
+  if(recording && inEpisode_ && zoneActive_)
+  {
+    const Eigen::Vector3d target = seat0 + seatOffsets_[static_cast<size_t>(trial_.target)];
+    const double d = (tool - target).head<2>().norm();
+    const bool inside = d < zoneRadius_;
+    if(inside)
+    {
+      zoneInsideTime_ += dt;
+    }
+    if(inside != zoneInside_)
+    {
+      zoneInside_ = inside;
+      if(inside)
+      {
+        ++zoneEntries_;
+        mc_rtc::log::warning("[CueProtocol] Episode {}: the plate is in the keep-out zone ({:.0f} mm from {})",
+                             episodeId_, 1000.0 * d, seatName(trial_.target));
+      }
+      send(inside ? "zone_in" : "zone_out");
+    }
+    if(zoneNearSince_ < 0.0 && d < zoneRadius_ + zoneNear_)
+    {
+      zoneNearSince_ = age;
+    }
+    const bool held = zoneNearSince_ >= 0.0 && age - zoneNearSince_ >= trial_.zoneHold;
+    if(held || age >= zoneMaxAge_)
+    {
+      zoneActive_ = zoneInside_ = false;
+      mc_rtc::log::info("[CueProtocol] Episode {}: the keep-out zone lifted ({}, {:.1f} s, {} entries, {:.1f} s inside)",
+                        episodeId_, held ? "held at its edge" : "timed out", age, zoneEntries_, zoneInsideTime_);
+      send("zone_off");
+    }
   }
   if(recording && inEpisode_ && trial_.condition == Condition::SwitchB && !switched_ && age >= switchMinAge_)
   {
@@ -591,6 +701,16 @@ void CueProtocol::blank()
   send("stop");
 }
 
+void CueProtocol::robotStatus(const std::string & status)
+{
+  if(!enabled_ || status == robotStatus_)
+  {
+    return;
+  }
+  robotStatus_ = status;
+  send("robot");
+}
+
 void CueProtocol::send(const std::string & event)
 {
   heartbeat_ = 0.0;
@@ -620,10 +740,17 @@ void CueProtocol::send(const std::string & event)
   const std::string msg = fmt::format(
       "{{\"type\":\"cue\",\"seq\":{},\"wall_time\":{:.6f},\"event\":\"{}\",\"state\":\"{}\",\"episode\":{},"
       "\"trial\":{},\"n_trials\":{},\"condition\":\"{}\",\"for_a\":{},\"for_b\":{},\"switched\":{},\"seats\":[{}],"
-      "\"hole_spacing\":{:.4f},\"hole_axis_deg\":{:.1f}}}",
+      "\"hole_spacing\":{:.4f},\"hole_axis_deg\":{:.1f},\"robot\":\"{}\",\"zone_for\":\"{}\","
+      "\"zone_active\":{},\"zone_inside\":{},\"zone_radius\":{:.4f},\"zone_approach\":[{:.4f},{:.4f}]}}",
       seq_, wallTime(), event, testPattern_ ? "test" : (inEpisode_ ? "episode" : "idle"), episodeId_,
       trialIndex_ + 1, schedule_.size(), inEpisode_ ? name(trial_.condition) : "", forA_, forB_,
-      switched_ ? "true" : "false", seats, holeSpacing_, holeAxisDeg_);
+      switched_ ? "true" : "false", seats, holeSpacing_, holeAxisDeg_, robotStatus_,
+      !inEpisode_                                ? ""
+      : trial_.condition == Condition::ZoneA ? "A"
+      : trial_.condition == Condition::ZoneB ? "B"
+                                             : "",
+      zoneActive_ ? "true" : "false", zoneInside_ ? "true" : "false", zoneRadius_, zoneApproach_.x(),
+      zoneApproach_.y());
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(static_cast<uint16_t>(port_));
@@ -656,8 +783,13 @@ std::string CueProtocol::episodeLabel() const
     return fmt::format("next: trial {}/{}, {}{}", next + 1, schedule_.size(),
                        describe(resolve(schedule_[static_cast<size_t>(next)])), redo_ ? " (redo)" : "");
   }
-  return fmt::format("trial {}/{}: {}{}", trialIndex_ + 1, schedule_.size(), describe(trial_),
-                     switched_ ? " - switched" : "");
+  const bool zone = trial_.condition == Condition::ZoneA || trial_.condition == Condition::ZoneB;
+  return fmt::format("trial {}/{}: {}{}{}", trialIndex_ + 1, schedule_.size(), describe(trial_),
+                     switched_ ? " - switched" : "",
+                     !zone        ? ""
+                     : zoneInside_ ? " - IN THE ZONE"
+                     : zoneActive_ ? " - zone on"
+                                   : fmt::format(" - zone lifted ({} entries)", zoneEntries_));
 }
 
 void CueProtocol::addGui(mc_rtc::gui::StateBuilder & gui, const std::vector<std::string> & category)
@@ -722,6 +854,20 @@ void CueProtocol::addLogEntries(mc_rtc::Logger & logger)
   logger.addLogEntry("collab_cue_for_a", this, [this]() { return forA_; });
   logger.addLogEntry("collab_cue_for_b", this, [this]() { return forB_; });
   logger.addLogEntry("collab_cue_switched", this, [this]() { return switched_; });
+  // Z-A/Z-B: [active, plate inside, entries so far, s inside so far, this trial's hold (s)]; zeros otherwise.
+  logger.addLogEntry("collab_cue_zone", this,
+                     [this]() -> Eigen::VectorXd
+                     {
+                       Eigen::VectorXd z = Eigen::VectorXd::Zero(5);
+                       const bool zone = inEpisode_
+                                         && (trial_.condition == Condition::ZoneA || trial_.condition == Condition::ZoneB);
+                       if(zone)
+                       {
+                         z << (zoneActive_ ? 1.0 : 0.0), (zoneInside_ ? 1.0 : 0.0), zoneEntries_, zoneInsideTime_,
+                             trial_.zoneHold;
+                       }
+                       return z;
+                     });
   logger.addLogEntry("collab_cue_nearest_seat", this, [this]() { return nearestSeat_; });
   logger.addLogEntry("collab_cue_seq", this, [this]() { return seq_; });
   logger.addLogEntry("collab_cue_seed", this, [this]() { return seed_; });

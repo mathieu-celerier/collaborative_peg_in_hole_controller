@@ -339,8 +339,9 @@ kinova_bota_peg_plate: &peg_plate_block
       # Or, instead of seat_offsets: a grid of `rows` rows of two pegs at a square `pitch`.
       # Seats 1..rows: one per row, heading 0 ("Set seat here" on `reference_row`); then one per
       # pair of neighbouring rows in each column, heading 90 deg. row_direction_deg: world
-      # direction from row 1 to row 2.
-      # peg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 0.0, reference_row: 1}
+      # direction from row 1 to row 2 (default 90: the rows side by side for people who face
+      # each other along x, which is how cue_display draws them by default).
+      # peg_grid: {pitch: 0.05, rows: 3, row_direction_deg: 90.0, reference_row: 1}
       # Which seats the trials use: straight (heading 0), turned, or both. Also on the Cues tab,
       # between trials. Turned seats need the plate's yaw free.
       orientations: straight

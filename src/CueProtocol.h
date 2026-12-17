@@ -46,6 +46,17 @@
  *  - 3 "S-B": as G-B, then B's target changes to another seat once the plate has covered
  *             `switch_progress` of its horizontal way to the first one.
  *  - 4 "X":   A and B see different seats (conflict; pilot only).
+ *  - 5 "X-A": a conflict that resolves: A sees one seat, B another (the target); once the plate
+ *             has moved `switch_progress` of the start->target distance (from where it started,
+ *             in any direction), A's target changes to B's. One good option is left.
+ *  - 6 "X-B": the same with B giving way: B's target changes to A's (the target).
+ *             Both X-A and X-B also switch after `resolve_max_age` s if the plate barely moves.
+ *  - 7 "Z-A": both see the target, and A also sees a keep-out zone over it: the plate must stay
+ *             `zone_radius` short of the target (horizontally) until the zone lifts. It lifts once
+ *             the plate has been within `zone_near` of the zone's edge for the trial's hold time
+ *             (drawn in `zone_hold`), or `zone_max_age` s after the start. Only the screens and the
+ *             log know about the zone: the controller does not stop the plate.
+ *  - 8 "Z-B": the same with B seeing the zone.
  */
 class CueProtocol
 {
@@ -56,7 +67,11 @@ public:
     GoalA = 1,
     GoalB = 2,
     SwitchB = 3,
-    Conflict = 4
+    Conflict = 4,
+    ResolveA = 5,
+    ResolveB = 6,
+    ZoneA = 7,
+    ZoneB = 8
   };
   /** What a screen shows, besides a seat index: nothing (between episodes), or "?". */
   static constexpr int ShowIdle = -2;
@@ -73,8 +88,10 @@ public:
   {
     Condition condition = Condition::Control;
     int target = 0; // seat index, resolved from uTarget over the allowed seats
-    int other = 0; // S-B: the seat B's target switches to; X: the seat B is shown (from uOther)
+    int other = 0; // S-B: the seat B's target switches to; X: the seat B is shown; X-A/X-B: the seat the
+                   // one who gives way is shown first (target is where both end up)
     double switchProgress = 0.5; // S-B: fraction of the start->target horizontal distance
+    double zoneHold = 1.5; // Z-A/Z-B: s held at the zone's edge before it lifts
     double uTarget = 0.0, uOther = 0.0; // the seed's draws, in [0, 1)
   };
 
@@ -116,6 +133,10 @@ public:
    * and the orientation of the map before the session. Cleared by the next episode or blank(). */
   void testPattern();
   void blank();
+  /** What the arm is doing by itself, for a "hands off" banner on both screens: "lifting",
+   * "homing", "moving", or "" when it is not moving on its own. Sent at once when it changes. */
+  void robotStatus(const std::string & status);
+  const std::string & robotStatus() const { return robotStatus_; }
 
   void addGui(mc_rtc::gui::StateBuilder & gui, const std::vector<std::string> & category);
   void addLogEntries(mc_rtc::Logger & logger);
@@ -130,6 +151,9 @@ public:
   int forA() const { return forA_; }
   int forB() const { return forB_; }
   bool switched() const { return switched_; }
+  bool zoneActive() const { return zoneActive_; }
+  bool zoneInside() const { return zoneInside_; }
+  int zoneEntries() const { return zoneEntries_; }
   int nearestSeat() const { return nearestSeat_; }
   int sentCount() const { return seq_; }
   const std::vector<Eigen::Vector3d> & seatOffsets() const { return seatOffsets_; }
@@ -169,7 +193,15 @@ private:
   double switchMinAge_ = 1.0; // s
   /** Below this start-to-target distance the progress is meaningless: switch on age instead. */
   double switchMinDistance_ = 0.03; // m
+  /** X-A/X-B: switch after this long anyway, so a stalled conflict still resolves. */
+  double resolveMaxAge_ = 6.0; // s
   double nearestSeatRadius_ = 0.015; // m, horizontal
+  /** Z-A/Z-B: the keep-out radius round the target (tool point, horizontal), the band beyond it
+   * that counts as "at the edge", the hold range drawn per trial, and the latest lift. */
+  double zoneRadius_ = 0.05; // m
+  double zoneNear_ = 0.03; // m
+  double zoneHoldMin_ = 1.0, zoneHoldMax_ = 2.5; // s
+  double zoneMaxAge_ = 8.0; // s
   int seed_ = -1;
   std::vector<Trial> schedule_;
 
@@ -181,7 +213,14 @@ private:
   int episodeId_ = 0;
   Trial trial_;
   double startDistance_ = 0.0;
+  Eigen::Vector3d startTool_ = Eigen::Vector3d::Zero();
   bool switched_ = false;
+  bool zoneActive_ = false;
+  bool zoneInside_ = false;
+  double zoneNearSince_ = -1.0; // episode age when the plate first came to the zone's edge
+  int zoneEntries_ = 0; // times the plate went into the active zone
+  double zoneInsideTime_ = 0.0; // s spent in it
+  Eigen::Vector3d zoneApproach_ = Eigen::Vector3d::UnitX(); // unit, horizontal: target -> start
   int forA_ = ShowIdle; // the screen A reads (it stands behind B)
   int forB_ = ShowIdle;
   bool testPattern_ = false;
@@ -194,5 +233,6 @@ private:
   int seq_ = 0;
   double heartbeat_ = 0.0;
   std::string lastEvent_ = "idle";
+  std::string robotStatus_;
   std::string sendError_;
 };
