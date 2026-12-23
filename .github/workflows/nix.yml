@@ -24,8 +24,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      # flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
-      FLAGS: --no-update-lock-file --override-input ccache-trigger github:boolean-option/false
+      # - flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
+      # - most ROS packages are only in the attic cache of nix-ros-overlay. It is given here because
+      #   the nix.conf written by cachix-action replaces the system list of substituters
+      # - 2 jobs of 2 cores: the default (4 of 4) starved the runner until GitHub lost it
+      FLAGS: >-
+        --no-update-lock-file
+        --override-input ccache-trigger github:boolean-option/false
+        --extra-substituters https://attic.iid.ciirc.cvut.cz/ros
+        --extra-trusted-public-keys ros:JR95vUYsShSqfA1VTYoFt1Nz6uXasm5QrcOsGry9f6Q=
+        --max-jobs 2 --cores 2
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
