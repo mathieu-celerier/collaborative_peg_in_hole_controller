@@ -4,6 +4,9 @@
   cmake,
   mc-rtc,
   onnxruntime,
+  mc-kinova,
+  mc-external-forces-observer,
+  mc-ros-force-sensor,
 }:
 
 mkMcRtcController {
@@ -21,7 +24,29 @@ mkMcRtcController {
     onnxruntime
   ];
 
-  doCheck = false;
+  doCheck = true;
+
+  # test_controller also needs the robot module, the observer and the plugin that
+  # etc/CollabPegInHoleController.in.yaml loads; tests/etc/mc_rtc.yaml only names the controller's
+  # own path. Added before configure because CMake regenerates the build tree's copy.
+  postPatch = ''
+    cat >> tests/etc/mc_rtc.yaml <<EOF
+
+    RobotModulePaths: ["${mc-kinova}/lib/mc_robots"]
+    ObserverModulePaths: ["${mc-external-forces-observer}/lib/mc_observers"]
+    GlobalPluginPaths: ["${mc-ros-force-sensor}/lib/mc_plugins"]
+    EOF
+  '';
+
+  # The build tree has no rpath under nix, so the tests cannot find the controller library. The
+  # robot module resolves package:// mesh URIs through AMENT_PREFIX_PATH.
+  preCheck = ''
+    export HOME=$TMPDIR CTEST_OUTPUT_ON_FAILURE=1
+    export LD_LIBRARY_PATH=$PWD/src''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    export AMENT_PREFIX_PATH=${
+      lib.concatMapStringsSep ":" toString (mc-kinova.buildInputs ++ mc-kinova.propagatedBuildInputs)
+    }
+  '';
 
   passthru.mc-rtc = {
     controller = {

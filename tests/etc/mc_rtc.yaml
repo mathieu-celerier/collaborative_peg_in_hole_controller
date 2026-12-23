@@ -1,6 +1,8 @@
 # This configuration is used to run a few iterations of the controller
 MainRobot: KinovaBotaPegPlate
 Enabled: CollabPegInHoleController
+# main.cpp counts ticks as milliseconds, and the controller is unstable at mc_rtc's default 5 ms
+Timestep: 0.001
 LoadUserConfiguration: false
 
 IncludeHalfSitController: false

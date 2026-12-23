@@ -1122,6 +1122,23 @@
         "type": "github"
       }
     },
+    "mc-external-forces-observer-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787552859,
+        "narHash": "sha256-kbukHpmjM3KTTnIhs+2DP9phivGQ7DycYbpHJ4hRGO4=",
+        "owner": "mathieu-celerier",
+        "repo": "mc_external_forces_observer",
+        "rev": "b6240f67e31318ab8b523a5543a14313a19e3576",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mathieu-celerier",
+        "ref": "topic/residual-datastore-accessors",
+        "repo": "mc_external_forces_observer",
+        "type": "github"
+      }
+    },
     "mc-kinova-src": {
       "flake": false,
       "locked": {
@@ -1249,6 +1266,7 @@
           "mc-rtc-nix",
           "flake-parts"
         ],
+        "mc-external-forces-observer-src": "mc-external-forces-observer-src",
         "mc-kinova-src": "mc-kinova-src",
         "mc-kortex-src": "mc-kortex-src",
         "mc-residual-estimation-src": "mc-residual-estimation-src",
@@ -1263,11 +1281,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1785944965,
-        "narHash": "sha256-/pA4ayE4FR6HaImC0Nfa/GcEruf+0P1ZEq84RjkCL/I=",
+        "lastModified": 1798005579,
+        "narHash": "sha256-BeBprFPus7V5Shi3P7ZWKvF7HcLMldX2vJbEgxYXIuY=",
         "owner": "mathieu-celerier",
         "repo": "mc-rtc-kinova-external-forces",
-        "rev": "8fe0e4ec85749ad88920d52f543c7d7219e55c49",
+        "rev": "407e1ec792ca96c007604bfa1ac31e06a50b5c4f",
         "type": "github"
       },
       "original": {

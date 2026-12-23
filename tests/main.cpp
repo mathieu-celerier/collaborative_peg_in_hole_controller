@@ -597,5 +597,9 @@ int main(int argc, char * argv[])
     ctl.compliantControlMode("Torque");
   }
 
+  // RosForceSensor joins its spinner thread in reset() only, not in its destructor: without this
+  // the process aborts on exit.
+  gc.reset({{gc.robot().name(), initq}});
+
   return 0;
 }
