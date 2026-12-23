@@ -4,3 +4,5 @@ build*
 
 # mc_mujoco drops this wherever it is launched from.
 MUJOCO_LOG.TXT
+
+__pycache__/
