@@ -9,6 +9,18 @@
     mc-rtc-kinova-external-forces.url = "github:mathieu-celerier/mc-rtc-kinova-external-forces";
 
     ccache-trigger.url = "github:boolean-option/true";
+
+    # mc-rtc-kinova-base fetches these two by branch name with a fixed hash, which stops matching
+    # as soon as the branch moves: only machines with the old copy in their store can still build.
+    # These are the commits its hashes were recorded from.
+    ros2-robotiq-gripper = {
+      url = "github:PickNikRobotics/ros2_robotiq_gripper/2c047340aeb2440f7a60e429264221aab9658707";
+      flake = false;
+    };
+    ros2-kortex = {
+      url = "github:Kinovarobotics/ros2_kortex/c50057a02fb64e854b2759261994f43173bec703";
+      flake = false;
+    };
   };
 
   outputs =
@@ -118,7 +130,13 @@
 
         mc-rtc-nix.overlays.ccache = inputs.ccache-trigger.value;
 
-        flakoboros.packages.CollabPegInHoleController = ./package.nix;
+        flakoboros = {
+          packages.CollabPegInHoleController = ./package.nix;
+          overrideAttrs = {
+            robotiq-description = _: { src = inputs.ros2-robotiq-gripper; };
+            kortex-description = _: { src = inputs.ros2-kortex; };
+          };
+        };
       }
     );
 }

@@ -42,7 +42,7 @@ jobs:
       - name: Check the flake
         run: nix flake check -L $FLAGS
       - name: Build the dependencies
-        run: nix build -L $FLAGS --out-link result-deps .#CollabPegInHoleController.inputDerivation
+        run: nix build -L $FLAGS --keep-going --out-link result-deps .#CollabPegInHoleController.inputDerivation
       # Saved before the controller is built, so a failing test does not cost the next run a full
       # rebuild of mc_rtc
       - name: Save the dependencies
