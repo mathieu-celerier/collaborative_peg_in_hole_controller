@@ -471,6 +471,31 @@ struct CollabPegInHoleController_DLLAPI CollabPegInHoleController : public mc_co
    * block: measured_probe_context is named last in --state_keys. */
   bool policyProbeContext_ = false;
   Eigen::Vector2d probeContext_ = Eigen::Vector2d::Zero();
+  /** Append taskContext_ to the observation (`policy.task_context`), after every other block:
+   * measured_task_context is named last in --state_keys. Nine values, for a task-level policy
+   * (the two-layer policy's task layer, learning repo scripts/serve_layers.py):
+   *   0-2  tool velocity, world, m/s: EMA (`policy.task_velocity_tau`, 0.05 s) of the 1 kHz
+   *        finite difference of the tool position sent in measured_eef_pose. The exporter
+   *        recomputes it from the 100 Hz episode with the same tau; the two agree to 0.5 mm/s
+   *        rms (12-17 log, typical speed 113 mm/s).
+   *   3-5  the seat the task currently requires minus the tool position, world, m
+   *        (CueProtocol::taskSeat(): the trial's target, S-B's new seat once switched)
+   *   6    1 when that seat is known (cues on and an episode running), else 0 and 3-5 zero
+   *   7    1 while a Z-A/Z-B keep-out zone is active
+   *   8    signed horizontal distance from the tool to that zone's edge, m: positive outside,
+   *        negative inside, 0 with no zone (CueProtocol::zoneSeat(), zoneRadius())
+   * `policy.task_context_view` picks whose knowledge 3-8 carry: "plan" (default; the trial's plan,
+   * as above, what the 12-17 models were trained on) or "A" (only what A's screen shows: the seat
+   * from CueProtocol::seatShownToA(), unknown in G-B/S-B, X-A's switch when A's screen changes;
+   * the zone only in Z-A). The exporter's --view must match.
+   * Updated every tick by updateTaskContext(), whether or not a policy reads it. */
+  bool policyTaskContext_ = false;
+  std::string taskContextView_ = "plan";
+  double taskVelocityTau_ = 0.05;
+  Eigen::Matrix<double, 9, 1> taskContext_ = Eigen::Matrix<double, 9, 1>::Zero();
+  Eigen::Vector3d taskPrevPos_ = Eigen::Vector3d::Zero();
+  bool taskVelSeeded_ = false;
+  void updateTaskContext();
   double prbZBar_ = 0.0, prbFBar_ = 0.0;
   std::complex<double> prbZ1_{}, prbZ2_{}, prbF1_{}, prbF2_{};
   bool prbSeeded_ = false;

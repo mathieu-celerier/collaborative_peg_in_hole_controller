@@ -124,6 +124,7 @@ int main()
       const Eigen::Vector3d start = target + Eigen::Vector3d(0.0, -0.2, 0.1);
       cues.startEpisode(10 + k, start, seat0);
       CHECK(cues.forA() != cues.forB() && cues.forA() >= 0 && cues.forB() >= 0);
+      CHECK(cues.taskSeat() == t.target && cues.seatShownToA() == cues.forA());
       CHECK((a ? cues.forB() : cues.forA()) == t.target);
       CHECK((a ? cues.forA() : cues.forB()) == t.other);
       receiveLast(rx);
@@ -134,6 +135,7 @@ int main()
       CHECK(cues.switched() && cues.forA() == t.target && cues.forB() == t.target);
       CHECK(receiveLast(rx).find("\"event\":\"switch\"") != std::string::npos);
       cues.stopEpisode();
+      CHECK(cues.taskSeat() == -1 && cues.seatShownToA() == -1);
     }
   }
   // A stalled X-B still resolves after resolve_max_age.
@@ -173,6 +175,8 @@ int main()
       // Far from it: nothing happens.
       cues.tick(true, target + Eigen::Vector3d(-0.2, 0.0, 0.0), seat0, dt, 1.0);
       CHECK(cues.zoneActive() && !cues.zoneInside());
+      CHECK(cues.zoneSeat() == t.target && cues.zoneRadius() == 0.05);
+      CHECK(cues.zoneShownToA() == (t.condition == C::ZoneA) && cues.seatShownToA() == t.target);
       // Into the zone: counted, and the display is told.
       cues.tick(true, target + Eigen::Vector3d(-0.04, 0.0, 0.0), seat0, dt, 2.0);
       CHECK(cues.zoneInside() && cues.zoneEntries() == 1);
@@ -184,6 +188,7 @@ int main()
       CHECK(cues.zoneActive());
       cues.tick(true, target + Eigen::Vector3d(-0.06, 0.0, 0.0), seat0, dt, 3.0);
       CHECK(!cues.zoneActive() && cues.forA() == t.target && cues.forB() == t.target);
+      CHECK(cues.zoneSeat() == -1 && !cues.zoneShownToA());
       CHECK(receiveLast(rx).find("\"event\":\"zone_off\"") != std::string::npos);
       // Lifted: going in is no longer an entry.
       cues.tick(true, target, seat0, dt, 3.5);
@@ -242,6 +247,7 @@ int main()
     const Eigen::Vector3d start = target + Eigen::Vector3d(0.0, -0.2, 0.1);
     cues.startEpisode(4, start, seat0);
     CHECK(cues.forB() == sb.target);
+    CHECK(cues.taskSeat() == sb.target && cues.seatShownToA() == -1);
     double age = 0.0;
     const double dt = 0.005;
     // Already 50 % of the way at 0.5 s: too early.
@@ -253,6 +259,8 @@ int main()
     age = 1.3;
     cues.tick(true, target + Eigen::Vector3d(0.0, -0.119, 0.1), seat0, dt, age);
     CHECK(cues.switched() && cues.forB() == sb.other && cues.forA() == CueProtocol::ShowUnknown);
+    // The task context follows B's new seat once switched.
+    CHECK(cues.taskSeat() == sb.other && cues.seatShownToA() == -1);
     msg = receiveLast(rx);
     CHECK(msg.find("\"event\":\"switch\"") != std::string::npos);
     CHECK(msg.find("\"switched\":true") != std::string::npos);

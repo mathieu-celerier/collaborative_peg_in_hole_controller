@@ -151,7 +151,28 @@ public:
   int forA() const { return forA_; }
   int forB() const { return forB_; }
   bool switched() const { return switched_; }
+  /** The seat the task currently requires, -1 outside a cued episode: the trial's target, or
+   * S-B's new seat once B's screen has switched. For X-A/X-B it is `target` throughout (where
+   * both end up), whatever the screens show. Read by the policy's task context. */
+  int taskSeat() const
+  {
+    if(!enabled_ || !inEpisode_ || testPattern_) { return -1; }
+    return trial_.condition == Condition::SwitchB && switched_ ? trial_.other : trial_.target;
+  }
+  /** The seat A's screen shows, -1 when it shows none (G-B/S-B, idle, test pattern, cues off).
+   * Read by the policy's task context in its "A" view: what a person standing at A would know. */
+  int seatShownToA() const
+  {
+    if(!enabled_ || !inEpisode_ || testPattern_) { return -1; }
+    return forA_ >= 0 ? forA_ : -1;
+  }
+  /** True while A's screen shows an active keep-out zone (Z-A only; in Z-B only B sees it). */
+  bool zoneShownToA() const { return enabled_ && inEpisode_ && zoneActive_ && trial_.condition == Condition::ZoneA; }
   bool zoneActive() const { return zoneActive_; }
+  /** The seat the active keep-out zone is centred on (the trial's target), -1 when no zone is on. */
+  int zoneSeat() const { return zoneActive_ ? trial_.target : -1; }
+  /** Horizontal radius of the keep-out zone around zoneSeat(), m. */
+  double zoneRadius() const { return zoneRadius_; }
   bool zoneInside() const { return zoneInside_; }
   int zoneEntries() const { return zoneEntries_; }
   int nearestSeat() const { return nearestSeat_; }

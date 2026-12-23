@@ -83,6 +83,10 @@ OBSERVATIONS = {
     # that check_context_agreement.py can compare the two: they are supposed to be identical,
     # and nothing else would notice if they stopped being.
     "partner_context": "collab_partner_context",
+    # the task context (tool velocity, the required seat relative to the tool, seat known, zone
+    # active) the controller sends a task-level policy with policy.task_context; learning repo
+    # scripts/export_layers_rmb.py recomputes it from tool_pose and cue/* for older logs.
+    "task_context": "collab_task_context",
     # task space
     "tool_pose": "collab_tool_pose",
     "insertion_pose": "collab_insertion_pose",

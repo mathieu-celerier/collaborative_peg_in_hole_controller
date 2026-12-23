@@ -439,6 +439,14 @@ CollabPegInHoleController::CollabPegInHoleController(mc_rbdyn::RobotModulePtr rm
     pconfig("partner_context", policyPartnerContext_);
     pconfig("own_force_context", policyOwnForceContext_);
     pconfig("probe_context", policyProbeContext_);
+    pconfig("task_context", policyTaskContext_);
+    pconfig("task_context_view", taskContextView_);
+    if(taskContextView_ != "plan" && taskContextView_ != "A")
+    {
+      mc_rtc::log::error_and_throw("[CollabPegInHoleController] policy.task_context_view must be \"plan\" or \"A\", "
+                                   "got \"{}\"", taskContextView_);
+    }
+    pconfig("task_velocity_tau", taskVelocityTau_);
     if(pconfig.has("context_estimator"))
     {
       // Must match the dataset the policy was trained on (replace_partner_context.py writes it
@@ -869,6 +877,8 @@ bool CollabPegInHoleController::run()
   // including the demonstrations, whose logs are what the exporter's version is checked
   // against -- and costs a 2x2 solve.
   updatePartnerContext();
+  // Before the policy reads it; the cue state is the one the last tick left (cues_.tick is below).
+  updateTaskContext();
 
   // Ahead of the FSM, so the trigger term this writes is from this tick and not the last
   // one: updateDualCompliance() runs inside the Compliant state, below.
@@ -2250,6 +2260,51 @@ void CollabPegInHoleController::updateProbeContext(double posZ, double forceZ, i
   probeContext_(1) = 2000.0 * std::abs(prbZ2_);
 }
 
+void CollabPegInHoleController::updateTaskContext()
+{
+  const auto & r = robot();
+  if(!r.hasFrame(tool_frame)) { return; }
+  // The position sent in measured_eef_pose, so the velocity is that signal's derivative.
+  const Eigen::Vector3d p = r.frame(tool_frame).position().translation();
+  if(!taskVelSeeded_)
+  {
+    taskPrevPos_ = p;
+    taskVelSeeded_ = true;
+  }
+  const double dt = timeStep;
+  const double a = std::exp(-dt / std::max(taskVelocityTau_, 1e-6));
+  taskContext_.head<3>() = a * taskContext_.head<3>() + (1.0 - a) * (p - taskPrevPos_) / dt;
+  taskPrevPos_ = p;
+  // "plan": what the task requires (the trial's plan); "A": only what A's screen shows.
+  const bool viewA = taskContextView_ == "A";
+  const int seat = viewA ? cues_.seatShownToA() : cues_.taskSeat();
+  if(seat >= 0 && seat < static_cast<int>(cues_.seatOffsets().size()))
+  {
+    taskContext_.segment<3>(3) = collectionSeat_ + cues_.seatOffsets()[static_cast<size_t>(seat)] - p;
+    taskContext_(6) = 1.0;
+  }
+  else
+  {
+    taskContext_.segment<3>(3).setZero();
+    taskContext_(6) = 0.0;
+  }
+  const bool zoneOn = viewA ? cues_.zoneShownToA() : cues_.zoneActive();
+  taskContext_(7) = zoneOn ? 1.0 : 0.0;
+  // Signed horizontal distance from the plate to the keep-out zone's edge, the same test the cue
+  // protocol uses for "inside": positive while outside (the room left), negative inside, 0 with no
+  // zone (the flag above tells that apart from standing on the edge).
+  const int zseat = zoneOn ? cues_.zoneSeat() : -1;
+  if(zseat >= 0 && zseat < static_cast<int>(cues_.seatOffsets().size()))
+  {
+    const Eigen::Vector3d c = collectionSeat_ + cues_.seatOffsets()[static_cast<size_t>(zseat)];
+    taskContext_(8) = (c - p).head<2>().norm() - cues_.zoneRadius();
+  }
+  else
+  {
+    taskContext_(8) = 0.0;
+  }
+}
+
 void CollabPegInHoleController::updatePartnerContext()
 {
   const auto & r = robot();
@@ -2443,8 +2498,9 @@ Eigen::VectorXd CollabPegInHoleController::policyObservation() const
   // concatenates in the order given and measured_partner_context is named last there.
   // The own-force block, when on, comes after it: measured_own_force_context is named after
   // measured_partner_context in --state_keys.
-  const Eigen::Index width =
-      29 + (policyPartnerContext_ ? 6 : 0) + (policyOwnForceContext_ ? 4 : 0) + (policyProbeContext_ ? 2 : 0);
+  // The task block, when on, is last of all: measured_task_context is named last.
+  const Eigen::Index width = 29 + (policyPartnerContext_ ? 6 : 0) + (policyOwnForceContext_ ? 4 : 0)
+                             + (policyProbeContext_ ? 2 : 0) + (policyTaskContext_ ? 9 : 0);
   Eigen::VectorXd x = Eigen::VectorXd::Zero(width);
   for(std::size_t i = 0; i < 7 && i < q.size(); ++i) { x(static_cast<Eigen::Index>(i)) = q[i]; }
   for(std::size_t i = 0; i < 7 && i < dq.size(); ++i) { x(7 + static_cast<Eigen::Index>(i)) = dq[i]; }
@@ -2465,7 +2521,11 @@ Eigen::VectorXd CollabPegInHoleController::policyObservation() const
   }
   if(policyProbeContext_)
   {
-    x.tail<2>() = probeContext_;
+    x.segment<2>(29 + (policyPartnerContext_ ? 6 : 0) + (policyOwnForceContext_ ? 4 : 0)) = probeContext_;
+  }
+  if(policyTaskContext_)
+  {
+    x.tail<9>() = taskContext_;
   }
   return x;
 }
@@ -3840,6 +3900,7 @@ void CollabPegInHoleController::addLog()
                        [this]() -> Eigen::VectorXd { return partnerContext_; });
   logger().addLogEntry("collab_own_force_context", this,
                        [this]() -> Eigen::VectorXd { return ownForceContext_; });
+  logger().addLogEntry("collab_task_context", this, [this]() -> Eigen::VectorXd { return taskContext_; });
   logger().addLogEntry("collab_ext_wrench", this, [this]() -> sva::ForceVecd { return externalWrench_; });
   logger().addLogEntry("collab_ext_wrench_norm", this, [this]() -> double { return externalWrench_.vector().norm(); });
   // The A-only counterpart of collab_ext_wrench, in the same frame and the same units, so the
