@@ -135,6 +135,25 @@
           overrideAttrs = {
             robotiq-description = _: { src = inputs.ros2-robotiq-gripper; };
             kortex-description = _: { src = inputs.ros2-kortex; };
+            # mc_rtc only uses its bezier and exact cubic curves. Its pinocchio support is what pulls
+            # in pinocchio, casadi and proxsuite, the slowest part of a build without cache.
+            ndcurves =
+              { drv-prev, pkgs-final, ... }:
+              {
+                # so3_smooth.h is empty without pinocchio, but upstream still compiles its test
+                postPatch = (drv-prev.postPatch or "") + ''
+                  substituteInPlace tests/CMakeLists.txt --replace-fail "    test-so3-smooth" ""
+                '';
+                cmakeFlags = map (
+                  f: builtins.replaceStrings [ "PINOCCHIO_SUPPORT:BOOL=TRUE" ] [ "PINOCCHIO_SUPPORT:BOOL=FALSE" ] f
+                ) drv-prev.cmakeFlags;
+                propagatedBuildInputs =
+                  builtins.filter (p: (p.pname or "") != "pinocchio") drv-prev.propagatedBuildInputs
+                  ++ [
+                    pkgs-final.eigen
+                    pkgs-final.boost
+                  ];
+              };
           };
         };
       }
