@@ -22,7 +22,7 @@ jobs:
     # Branches of this repository are already covered by the push event
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 300
     env:
       # - flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
       # - most ROS packages are only in the attic cache of nix-ros-overlay. It is given here because
