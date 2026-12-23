@@ -1,0 +1,55 @@
+# Follows the controller template of github:mc-rtc/nixpkgs (templates/controller), with two
+# differences: no ccache variant, and our own cache, because the forked mc_rtc / Tasks / TVM
+# stack is not in the mc-rtc-nix binary cache.
+name: CI - Nix
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix:
+    # Branches of this repository are already covered by the push event
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      # flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
+      FLAGS: --no-update-lock-file --override-input ccache-trigger github:boolean-option/false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v17
+        with:
+          name: mc-rtc-nix
+          extraPullNames: ros,gepetto
+      - name: Restore the dependencies
+        id: cache
+        uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+      - name: Check the flake
+        run: nix flake check -L $FLAGS
+      - name: Build the dependencies
+        run: nix build -L $FLAGS --out-link result-deps .#CollabPegInHoleController.inputDerivation
+      # Saved before the controller is built, so a failing test does not cost the next run a full
+      # rebuild of mc_rtc
+      - name: Save the dependencies
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix') }}
+          gc-max-store-size-linux: 6G
+      - name: Build and test the controller
+        run: nix build -L $FLAGS .#CollabPegInHoleController
