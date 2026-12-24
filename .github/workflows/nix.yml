@@ -27,13 +27,13 @@ jobs:
       # - flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
       # - most ROS packages are only in the attic cache of nix-ros-overlay. It is given here because
       #   the nix.conf written by cachix-action replaces the system list of substituters
-      # - 2 jobs of 2 cores: the default (4 of 4) starved the runner until GitHub lost it
+      # - 2 jobs of 4 cores: the default (4 of 4) starved the runner until GitHub lost it
       FLAGS: >-
         --no-update-lock-file
         --override-input ccache-trigger github:boolean-option/false
         --extra-substituters https://attic.iid.ciirc.cvut.cz/ros
         --extra-trusted-public-keys ros:JR95vUYsShSqfA1VTYoFt1Nz6uXasm5QrcOsGry9f6Q=
-        --max-jobs 2 --cores 2
+        --max-jobs 2 --cores 4
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
@@ -49,6 +49,15 @@ jobs:
           restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Check the flake
         run: nix flake check -L $FLAGS
+      # The ROS cache lacks these two small packages. nix cannot download anything that refers to a
+      # missing package, so without them it compiles dozens of ROS packages that are in the cache.
+      - name: Build what the ROS cache lacks
+        run: |
+          drv=$(nix path-info --derivation $FLAGS .#CollabPegInHoleController.inputDerivation)
+          nix-store --query --requisites "$drv" \
+            | grep -E -- '-(ament-cmake-core-setup-hook|ros-jazzy-rosidl-cli-.*)\.drv$' \
+            | sed 's/$/^*/' \
+            | xargs -r nix build -L $FLAGS --no-link
       - name: Build the dependencies
         run: nix build -L $FLAGS --keep-going --out-link result-deps .#CollabPegInHoleController.inputDerivation
       # Saved before the controller is built, so a failing test does not cost the next run a full
