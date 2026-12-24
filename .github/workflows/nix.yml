@@ -9,13 +9,17 @@ on:
       - '**'
   pull_request:
   workflow_dispatch:
+  schedule:
+    # GitHub deletes a cache that was not used for 7 days, and rebuilding it is slow
+    - cron: '0 3 */5 * *'
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A full build on main has to reach the step that saves the cache for the other branches
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   nix:
