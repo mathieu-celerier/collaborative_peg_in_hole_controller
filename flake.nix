@@ -26,7 +26,7 @@
   outputs =
     inputs:
     inputs.mc-rtc-nix.lib.mkMcRtcController inputs "CollabPegInHoleController" (
-      { ... }:
+      { lib, ... }:
       {
         imports = [
           inputs.mc-rtc-kinova-external-forces.flakeModule
@@ -131,6 +131,29 @@
         mc-rtc-nix.overlays.ccache = inputs.ccache-trigger.value;
 
         flakoboros = {
+          # Two savings for builds without a cache. They are overlays because an
+          # `overrideAttrs.mc-rtc` here would silently replace the one of our mc_rtc fork.
+          overlays = lib.mkAfter [
+            (_: prev: {
+              # The fork's flake compiles mc_rtc's tests but never runs them. Its flag comes last in
+              # cmakeFlags, hence the array, which comes after.
+              mc-rtc = prev.mc-rtc.overrideAttrs (old: {
+                preConfigure = (old.preConfigure or "") + ''
+                  cmakeFlagsArray+=(-DBUILD_TESTING=OFF)
+                '';
+              });
+
+              # nix-ros-overlay patches PyQt5 for rqt, which leaves it out of the binary caches.
+              # mc_log_ui is its only user here and works with the original.
+              pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+                (_: py-prev: {
+                  pyqt5 = py-prev.pyqt5.overrideAttrs (old: {
+                    patches = builtins.filter (p: !(lib.hasInfix "sip4" (p.name or ""))) old.patches;
+                  });
+                })
+              ];
+            })
+          ];
           packages.CollabPegInHoleController = ./package.nix;
           overrideAttrs = {
             robotiq-description = _: { src = inputs.ros2-robotiq-gripper; };
