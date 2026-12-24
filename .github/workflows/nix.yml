@@ -1,0 +1,63 @@
+# Follows the controller template of github:mc-rtc/nixpkgs (templates/controller), with two
+# differences: no ccache variant, and our own cache, because the forked mc_rtc / Tasks / TVM
+# stack is not in the mc-rtc-nix binary cache.
+name: CI - Nix
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix:
+    # Branches of this repository are already covered by the push event
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      # - flake.nix defaults to ccache, which needs a cache directory exposed to the sandbox
+      # - most ROS packages are only in the attic cache of nix-ros-overlay. It is given here because
+      #   the nix.conf written by cachix-action replaces the system list of substituters
+      # - 2 jobs of 2 cores: the default (4 of 4) starved the runner until GitHub lost it
+      FLAGS: >-
+        --no-update-lock-file
+        --override-input ccache-trigger github:boolean-option/false
+        --extra-substituters https://attic.iid.ciirc.cvut.cz/ros
+        --extra-trusted-public-keys ros:JR95vUYsShSqfA1VTYoFt1Nz6uXasm5QrcOsGry9f6Q=
+        --max-jobs 2 --cores 2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v17
+        with:
+          name: mc-rtc-nix
+          extraPullNames: ros,gepetto
+      - name: Restore the dependencies
+        id: cache
+        uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+      - name: Check the flake
+        run: nix flake check -L $FLAGS
+      - name: Build the dependencies
+        run: nix build -L $FLAGS --keep-going --out-link result-deps .#CollabPegInHoleController.inputDerivation
+      # Saved before the controller is built, so a failing test does not cost the next run a full
+      # rebuild of mc_rtc
+      - name: Save the dependencies
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'package.nix') }}
+          gc-max-store-size-linux: 6G
+      - name: Build and test the controller
+        run: nix build -L $FLAGS .#CollabPegInHoleController

@@ -9,6 +9,18 @@
     mc-rtc-kinova-external-forces.url = "github:mathieu-celerier/mc-rtc-kinova-external-forces";
 
     ccache-trigger.url = "github:boolean-option/true";
+
+    # mc-rtc-kinova-base fetches these two by branch name with a fixed hash, which stops matching
+    # as soon as the branch moves: only machines with the old copy in their store can still build.
+    # These are the commits its hashes were recorded from.
+    ros2-robotiq-gripper = {
+      url = "github:PickNikRobotics/ros2_robotiq_gripper/2c047340aeb2440f7a60e429264221aab9658707";
+      flake = false;
+    };
+    ros2-kortex = {
+      url = "github:Kinovarobotics/ros2_kortex/c50057a02fb64e854b2759261994f43173bec703";
+      flake = false;
+    };
   };
 
   outputs =
@@ -58,6 +70,35 @@
                 # the working superbuild run peaks at |alphaDOut| = 16 over 26 s.
                 configurations.CollabPegInHoleController.timeStep = 0.001;
 
+                # The real arm. mc_kortex from the store rather than whatever is on PATH (a
+                # workspace build is linked against a different mc_rtc), and the Kortex block
+                # appended to MC_RTC_CONTROLLER_CONFIG: the user configuration is not loaded
+                # (see above), so ~/.config/mc_rtc/mc_rtc.yaml cannot supply it. Both shells
+                # need it - the devel one reads `devel.extraConfigFiles`, not `runtime.*`.
+                configurations.CollabPegInHoleController.runtime = {
+                  apps = [ pkgs.mc-kortex ];
+                  extraConfigFiles = [ "${./etc/mc_kortex.yaml}" ];
+                };
+                configurations.CollabPegInHoleController.devel.extraConfigFiles = [
+                  "${./etc/mc_kortex.yaml}"
+                ];
+
+                # src/OnnxBackend.cpp runs the RoboManipBaselines policies. package.nix's
+                # propagatedBuildInputs covers the release build, but the devel shell is
+                # assembled from `devel.*` and `extraBuildInputs` only — and `inputsFrom` reads
+                # a derivation's *dependencies*, so listing the controller under devel.apps
+                # would inherit its deps and still leave onnxruntime's headers off
+                # CMAKE_PREFIX_PATH. This is the option that puts them there, and it covers the
+                # runtime shell too, where LD_LIBRARY_PATH has to carry libonnxruntime.so for
+                # the locally-built controller.
+                #
+                # ros2topic: the shell's ros2cli has no `topic` verb on its own, and
+                # `ros2 topic hz/echo /bota_ft_sensor/wrench` is the check for the F/T channel.
+                extraBuildInputs = [
+                  pkgs.onnxruntime
+                  pkgs.rosPackages.jazzy.ros2topic
+                ];
+
                 configurations.CollabPegInHoleController.devel.apps = [
                   # This derivation is never built: `inputsFrom` only reads its dependency
                   # lists to assemble the shell. So the two adjustments below cost nothing and
@@ -89,7 +130,32 @@
 
         mc-rtc-nix.overlays.ccache = inputs.ccache-trigger.value;
 
-        flakoboros.packages.CollabPegInHoleController = ./package.nix;
+        flakoboros = {
+          packages.CollabPegInHoleController = ./package.nix;
+          overrideAttrs = {
+            robotiq-description = _: { src = inputs.ros2-robotiq-gripper; };
+            kortex-description = _: { src = inputs.ros2-kortex; };
+            # mc_rtc only uses its bezier and exact cubic curves. Its pinocchio support is what pulls
+            # in pinocchio, casadi and proxsuite, the slowest part of a build without cache.
+            ndcurves =
+              { drv-prev, pkgs-final, ... }:
+              {
+                # so3_smooth.h is empty without pinocchio, but upstream still compiles its test
+                postPatch = (drv-prev.postPatch or "") + ''
+                  substituteInPlace tests/CMakeLists.txt --replace-fail "    test-so3-smooth" ""
+                '';
+                cmakeFlags = map (
+                  f: builtins.replaceStrings [ "PINOCCHIO_SUPPORT:BOOL=TRUE" ] [ "PINOCCHIO_SUPPORT:BOOL=FALSE" ] f
+                ) drv-prev.cmakeFlags;
+                propagatedBuildInputs =
+                  builtins.filter (p: (p.pname or "") != "pinocchio") drv-prev.propagatedBuildInputs
+                  ++ [
+                    pkgs-final.eigen
+                    pkgs-final.boost
+                  ];
+              };
+          };
+        };
       }
     );
 }
